@@ -1,0 +1,10 @@
+{
+  "name": "OPTML Tuning",
+  "author": "OPTML Steam Machine",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["performance", "overclock", "undervolt", "gpu", "cpu", "root"],
+    "description": "Live GPU OverDrive (UV/SCLK/MCLK), CPU SMU Power/Time Limits, Hybrid Zen4/Zen4c Pinning & Fan Control for Valve Steam Machine (Fremont)."
+  }
+}

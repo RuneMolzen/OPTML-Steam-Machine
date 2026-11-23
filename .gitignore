@@ -3,4 +3,10 @@
 .env.*
 *.local
 .secrets/
+
+# Build / dependency caches
+node_modules/
+__pycache__/
+*.pyc
+
 *.rsls
