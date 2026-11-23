@@ -1,0 +1,6 @@
+# Local environment & credentials (never commit)
+.env
+.env.*
+*.local
+.secrets/
+*.rsls
