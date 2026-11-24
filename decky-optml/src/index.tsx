@@ -5,7 +5,9 @@ import {
   Focusable,
   PanelSection,
   PanelSectionRow,
+  Router,
   SliderField,
+  TextField,
   ToggleField,
   gamepadDialogClasses,
   gamepadSliderClasses,
@@ -24,64 +26,82 @@ interface SelectOption {
   hint: string;
 }
 
+interface UserPreset {
+  id: string;
+  name: string;
+  config: ConfigMap;
+  updated_at?: string;
+}
+
+interface ProtonRuntimeInfo {
+  installed_protons: string[];
+  ge_protons?: string[];
+  has_ge_or_custom: boolean;
+  steam_restart_required_for_ge?: boolean;
+  ntsync_available: boolean;
+  mesa_anti_lag_available: boolean;
+  gamescopectl_available?: boolean;
+  running_app_id?: string | null;
+  running_app_name?: string;
+  game_upscalers?: Record<string, ConfigMap>;
+  game_upscaler_names?: Record<string, string>;
+  upscaler_defaults?: ConfigMap;
+}
+
+interface GeInstallState {
+  status: "idle" | "checking" | "downloading" | "verifying" | "extracting" | "done" | "error";
+  pct: number;
+  detail: string;
+  tag: string;
+  already_present?: boolean;
+}
+
+interface DiagnosticItem {
+  label: string;
+  status: "active" | "standby" | "inactive" | "off";
+  detail: string;
+}
+
+interface ActiveDiagnostics {
+  running_app_id?: string | null;
+  running_app_name?: string;
+  game_pid?: number | null;
+  game_exe?: string;
+  proton_used?: string;
+  is_ge_proton_used?: boolean;
+  graphics_api?: string;
+  display_res?: string;
+  window_res?: string;
+  gamescope_filter_idx?: number;
+  hardware_items: DiagnosticItem[];
+  game_items: DiagnosticItem[];
+}
+
 interface FullState {
   config: ConfigMap;
   active_config: ConfigMap;
   stock: ConfigMap;
+  user_presets: UserPreset[];
+  proton_runtime?: ProtonRuntimeInfo;
+  diagnostics?: ActiveDiagnostics;
+  ge_install?: GeInstallState;
   is_temp_active: boolean;
   unclean_boots: number;
   last_safe_reason: string | null;
+  boot?: {
+    srso_off_active: boolean;
+    grub_srso_off: boolean;
+    reboot_required_for_srso: boolean;
+    dcfeaturemask?: string;
+    hdmi_frl_active?: boolean;
+    grub_hdmi_frl?: boolean;
+    reboot_required_for_hdmi_frl?: boolean;
+  };
   gpu: {
     od_active: boolean;
     ppfeaturemask: string;
     grub_od_enabled: boolean;
     reboot_required_for_od: boolean;
-    dpm_level: string;
-    power_avg_w?: number;
-    power_cap_w?: number;
-    temp_edge_c?: number;
-    temp_hotspot_c?: number;
-    temp_vram_c?: number;
-    sclk_mhz?: number;
-    curr_sclk_mhz?: number;
-    avg_sclk_mhz?: number;
-    gfx_activity_pct?: number;
-    gfxoff_sleep?: boolean;
-    mclk_mhz?: number;
-    vddgfx_mv?: number;
-    od_sclk_min_mhz?: number;
-    od_sclk_max_mhz?: number;
-    od_mclk_max_mhz?: number;
-    od_vddgfx_offset_mv?: number;
-    active_profile?: string;
-  };
-  cpu: {
-    stapm_limit?: number;
-    stapm_val?: number;
-    slow_limit?: number;
-    slow_val?: number;
-    fast_limit?: number;
-    fast_val?: number;
-    tdc_limit?: number;
-    tdc_val?: number;
-    edc_limit?: number;
-    edc_val?: number;
-    thm_limit?: number;
-    thm_val?: number;
-    epp: string;
-    scx_state?: string;
-    boost: boolean;
-    zen4_cpus: number[];
-    zen4c_cpus: number[];
-  };
-  system: {
-    fan_rpm: number;
-    fan_target_rpm: number;
-    pcie_aspm?: string;
-    nmi_watchdog?: number;
-    thp: string;
-    swappiness: number;
-    split_lock_mitigate: number;
   };
 }
 
@@ -89,41 +109,163 @@ interface BackendResponse {
   ok: boolean;
   error?: string;
   warnings?: string[];
+  preset?: UserPreset;
+  ge_proton?: { installed: string; already_present: boolean };
   state?: FullState;
 }
 
 const getStateRpc = callable<[], BackendResponse>("get_state");
 const applySettingsRpc = callable<[updates: ConfigMap, persist: boolean], BackendResponse>("apply_settings");
-const applyPresetRpc = callable<[presetName: string, persist: boolean], BackendResponse>("apply_preset");
+const savePresetRpc = callable<
+  [draftCfg: ConfigMap, name: string, presetId?: string | null],
+  BackendResponse
+>("save_preset");
+const loadPresetRpc = callable<[presetId: string, persist: boolean], BackendResponse>("load_preset");
+const renamePresetRpc = callable<[presetId: string, newName: string], BackendResponse>("rename_preset");
+const deletePresetRpc = callable<[presetId: string], BackendResponse>("delete_preset");
 const resetStockRpc = callable<[], BackendResponse>("reset_stock");
-const setOverdriveBootRpc = callable<[enable: boolean], BackendResponse>("set_overdrive_boot");
+const setBootFlagRpc = callable<[flagKey: string, enable: boolean], BackendResponse>("set_boot_flag");
+const updateGameUpscalerRpc = callable<
+  [appId: string, updates: ConfigMap, gameName: string],
+  BackendResponse
+>("update_game_upscaler");
+const resetGameUpscalerRpc = callable<[appId: string], BackendResponse>("reset_game_upscaler");
+const installGeProtonRpc = callable<[], BackendResponse>("install_ge_proton");
+const restartSteamClientRpc = callable<[], { ok: boolean; error?: string }>("restart_steam_client");
 const rebootSystemRpc = callable<[], { ok: boolean; error?: string }>("reboot_system");
 
-const PRESET_OPTIONS: SelectOption[] = [
+const FORCE_RENDER_RES_OPTIONS: SelectOption[] = [
   {
-    data: "stock",
-    label: "Factory Stock",
-    hint: "Restores all GPU, CPU, fan, PCIe, SSD & kernel values to Valve defaults.",
+    data: "native",
+    label: "Native Display Resolution (Off)",
+    hint: "Game renders at full monitor resolution (or Steam's default).",
   },
   {
-    data: "balanced-uv",
-    label: "Balanced UV (Recommended)",
-    hint: "-25mV GPU UV, 1175MHz VRAM, scx_lavd Autopilot, Zen 4c pinning & SSD Wear Guard.",
+    data: "2560x1440",
+    label: "2560×1440 (1440p → 4K / UW Upscale)",
+    hint: "Forces max 2560×1440 render resolution in Steam/Gamescope (restart game to apply).",
   },
   {
-    data: "max-perf",
-    label: "Max Performance",
-    hint: "-35mV GPU UV, 2525MHz GPU, 1200MHz VRAM, 30/43/53W CPU + scx_lavd Performance.",
+    data: "2560x1080",
+    label: "2560×1080 (21:9 Ultrawide Upscale)",
+    hint: "Ideal for 3440×1440 (21:9) displays: ~45% fewer pixels in Hades II & non-FSR games, upscaled cleanly to 3440×1440!",
   },
   {
-    data: "quiet-eff",
-    label: "Quiet Efficiency (Sweet-Spot)",
-    hint: "~97% FPS at ~25W less power: -30mV GPU, 85W TGP, 22W CPU, Dynamic EPP, ASPM & RAM Logs.",
+    data: "1920x1080",
+    label: "1920×1080 (1080p High-FPS Upscale)",
+    hint: "Halves or quarters GPU pixel load for high-refresh 120–360Hz gaming; pair with Gamescope FSR 1 or SGSR.",
   },
   {
-    data: "ultra-eco",
-    label: "Ultra Eco (2D / Indie / Media)",
-    hint: "Max energy & SSD saving: 60W GPU, 15W CPU no-boost, Core Compaction, Super-ASPM & RAM Logs.",
+    data: "1600x900",
+    label: "1600×900 (900p Performance Upscale)",
+    hint: "Aggressive GPU load reduction for heavy AAA games without built-in upscalers.",
+  },
+  {
+    data: "1280x720",
+    label: "1280×720 (720p Ultra-Performance)",
+    hint: "Maximum FPS / integer-friendly upscale for ultra-demanding titles.",
+  },
+];
+
+const GAMESCOPE_UPSCALER_OPTIONS: SelectOption[] = [
+  {
+    data: "default",
+    label: "Standard Linear (Default)",
+    hint: "Standard bilinear compositor scaling.",
+  },
+  {
+    data: "fsr",
+    label: "AMD FSR 1.0 (Spatial Edge-Adaptive)",
+    hint: "Forces hardware AMD FSR 1.0 upscaling + RCAS in Gamescope on ANY game rendered below monitor resolution (e.g. Hades II).",
+  },
+  {
+    data: "sgsr",
+    label: "SGSR 1 + RCAS (Crisp & Fast)",
+    hint: "Snapdragon Game Super Resolution single-pass spatial upscaler — very low GPU overhead & clean 2D/UI edges.",
+  },
+  {
+    data: "nis",
+    label: "NVIDIA NIS v1.0.3 (Directional)",
+    hint: "Directional spatial upscaler & sharpener running natively on AMD RDNA3 compute.",
+  },
+  {
+    data: "nearest",
+    label: "Pixel / Integer (Retro & 2D Pixel Art)",
+    hint: "Zero-blur nearest-neighbor scaling for pixel-art games.",
+  },
+];
+
+const SHADER_CACHE_OPTIONS: SelectOption[] = [
+  {
+    data: "default",
+    label: "Default (~1 GB)",
+    hint: "Standard Mesa on-disk shader cache size; may evict old shaders across large DX12 libraries.",
+  },
+  {
+    data: "4g",
+    label: "4 GB",
+    hint: "Expanded RADV Vulkan shader cache to prevent shader eviction & recompilation hitches.",
+  },
+  {
+    data: "10g",
+    label: "10 GB (Recommended)",
+    hint: "Keeps compiled RDNA3 pipelines cached across many AAA Unreal Engine 5 / DX12 titles.",
+  },
+  {
+    data: "20g",
+    label: "20 GB (Large Library)",
+    hint: "Maximum persistent shader cache retention so games never recompile shaders twice.",
+  },
+];
+
+const ANTI_LAG_OPTIONS: SelectOption[] = [
+  {
+    data: "auto",
+    label: "Auto (Game Controlled)",
+    hint: "Only engages when a game natively calls VK_AMD_anti_lag.",
+  },
+  {
+    data: "force_on",
+    label: "Force Universal Low-Latency (Recommended)",
+    hint: "Enables VK_LAYER_MESA_anti_lag AND forces DXVK/VKD3D 1-frame latency queue + sleep in ALL games (incl. Hades II). Auto-bypassed when FSR 4 is active.",
+  },
+  {
+    data: "force_off",
+    label: "Force Disable",
+    hint: "Completely disables the Mesa Anti-Lag 2 Vulkan layer for maximum compatibility.",
+  },
+];
+
+const DXVK_PACE_OPTIONS: SelectOption[] = [
+  {
+    data: "off",
+    label: "Off (Uncapped / Steam Limiter)",
+    hint: "Leaves frame limiting to the game or SteamOS Gamescope.",
+  },
+  {
+    data: "low_latency",
+    label: "Low-Latency Sleep Only (Uncapped)",
+    hint: "Enables DXVK_LATENCY_SLEEP=1 to reduce render-queue input lag without capping FPS.",
+  },
+  {
+    data: "30",
+    label: "30 FPS Driver Cap + Latency Sleep",
+    hint: "Engine-side DXVK/VKD3D 30 FPS cap — noticeably lower input lag than external compositor caps.",
+  },
+  {
+    data: "40",
+    label: "40 FPS Driver Cap (120Hz Sweet-Spot)",
+    hint: "Even 3:1 frame pacing on 120Hz VRR/TV displays with minimal input latency.",
+  },
+  {
+    data: "60",
+    label: "60 FPS Driver Cap + Latency Sleep",
+    hint: "Consistent 16.67ms frametimes with lower input lag & GPU power draw.",
+  },
+  {
+    data: "120",
+    label: "120 FPS Driver Cap + Latency Sleep",
+    hint: "Caps high-refresh menus/games cleanly inside DXVK/VKD3D to prevent coil whine & VRR overshoot.",
   },
 ];
 
@@ -345,6 +487,8 @@ interface InlineSelectProps {
   options: SelectOption[];
   value?: string;
   placeholder?: string;
+  disabled?: boolean;
+  disabledReason?: string;
   onSelect: (val: string) => void;
 }
 
@@ -354,6 +498,8 @@ function InlineSelectField({
   options,
   value,
   placeholder,
+  disabled = false,
+  disabledReason,
   onSelect,
 }: InlineSelectProps) {
   const [open, setOpen] = useState(false);
@@ -362,11 +508,19 @@ function InlineSelectField({
 
   const current = options.find((o) => o.data === value);
   const buttonText = current ? current.label : placeholder || "Select...";
-  const mergedDesc = current
+  const mergedDesc = disabled && disabledReason
+    ? disabledReason
+    : current
     ? description
       ? `${description} — ${current.hint}`
       : current.hint
     : description;
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
 
   const closeAndRestoreFocus = () => {
     const triggerEl = triggerRef.current;
@@ -396,20 +550,28 @@ function InlineSelectField({
   }, [open]);
 
   return (
-    <div style={{ width: "100%" }}>
+    <div style={{ width: "100%", opacity: disabled ? 0.48 : 1 }}>
       <Field
         ref={triggerRef}
         label={label}
-        description={mergedDesc}
-        focusable={true}
-        highlightOnFocus={true}
+        description={
+          disabled && disabledReason ? (
+            <span style={{ color: "#fbbf24" }}>{disabledReason}</span>
+          ) : (
+            mergedDesc
+          )
+        }
+        focusable={!disabled}
+        highlightOnFocus={!disabled}
         childrenLayout="below"
-        bottomSeparator={open ? "none" : "standard"}
+        bottomSeparator={open && !disabled ? "none" : "standard"}
         onActivate={() => {
+          if (disabled) return;
           if (open) closeAndRestoreFocus();
           else setOpen(true);
         }}
         onClick={() => {
+          if (disabled) return;
           if (open) closeAndRestoreFocus();
           else setOpen(true);
         }}
@@ -427,11 +589,13 @@ function InlineSelectField({
           }}
         >
           <span>{buttonText}</span>
-          <span style={{ opacity: 0.75, marginLeft: "8px" }}>{open ? "▲" : "▼"}</span>
+          <span style={{ opacity: 0.75, marginLeft: "8px" }}>
+            {disabled ? "🔒" : open ? "▲" : "▼"}
+          </span>
         </div>
       </Field>
 
-      {open && (
+      {open && !disabled && (
         <Focusable
           flow-children="column"
           onCancel={(e: CustomEvent) => {
@@ -565,16 +729,142 @@ function zen4cMhzToKhz(mhz: number): number {
   return mhz >= 3570 ? 4863535 : mhz * 1000;
 }
 
+function configsMatch(a: ConfigMap, b: ConfigMap, stock: ConfigMap): boolean {
+  for (const k of Object.keys(stock)) {
+    if ((a[k] ?? stock[k]) !== (b[k] ?? stock[k])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function nextDefaultPresetName(presets: UserPreset[]): string {
+  const used = new Set(presets.map((p) => p.name.trim().toLowerCase()));
+  let n = 1;
+  while (used.has(`preset ${n}`)) {
+    n += 1;
+  }
+  return `Preset ${n}`;
+}
+
+function summarizePreset(cfg: ConfigMap, stock: ConfigMap): string {
+  const parts: string[] = [];
+  if (cfg["gpu.vddgfx_offset_mv"] !== stock["gpu.vddgfx_offset_mv"]) {
+    parts.push(`${cfg["gpu.vddgfx_offset_mv"]}mV UV`);
+  }
+  if (cfg["gpu.sclk_max_mhz"] !== stock["gpu.sclk_max_mhz"]) {
+    parts.push(`${cfg["gpu.sclk_max_mhz"]}MHz GPU`);
+  }
+  if (cfg["gpu.mclk_max_mhz"] !== stock["gpu.mclk_max_mhz"]) {
+    parts.push(`${cfg["gpu.mclk_max_mhz"]}MHz VRAM`);
+  }
+  if (cfg["gpu.power_cap_w"] !== stock["gpu.power_cap_w"]) {
+    parts.push(`${cfg["gpu.power_cap_w"]}W TGP`);
+  }
+  if (
+    cfg["cpu.stapm_limit_w"] !== stock["cpu.stapm_limit_w"] ||
+    cfg["cpu.slow_limit_w"] !== stock["cpu.slow_limit_w"] ||
+    cfg["cpu.fast_limit_w"] !== stock["cpu.fast_limit_w"]
+  ) {
+    parts.push(`CPU ${cfg["cpu.stapm_limit_w"]}/${cfg["cpu.slow_limit_w"]}/${cfg["cpu.fast_limit_w"]}W`);
+  }
+  if (cfg["cpu.scx_scheduler"] !== stock["cpu.scx_scheduler"]) {
+    parts.push(`LAVD:${cfg["cpu.scx_scheduler"]}`);
+  }
+  if (cfg["fan.system_rpm"] !== stock["fan.system_rpm"]) {
+    parts.push(`Fan ${cfg["fan.system_rpm"]}RPM`);
+  }
+  if (cfg["proton.vkd3d_8gb_vram"]) {
+    parts.push("8GB-Guard");
+  }
+  if (cfg["proton.ntsync"]) {
+    parts.push("NTSync");
+  }
+  if (parts.length === 0) {
+    const diffCount = Object.keys(stock).filter((k) => (cfg[k] ?? stock[k]) !== stock[k]).length;
+    return diffCount === 0 ? "Factory Stock values" : `${diffCount} custom setting(s)`;
+  }
+  return parts.slice(0, 5).join(" · ");
+}
+
+const DEFAULT_GAME_UPSCALER: ConfigMap = {
+  fsr4_rdna3: false,
+  fsr4_hud: false,
+  upscaler_dll_upgrade: false,
+  dlss_nvapi: false,
+  force_render_res: "native",
+  gamescope_upscaler: "default",
+  gamescope_sharpness: 5,
+  cas_sharpen: 0,
+  wine_fsr: "off",
+  wine_fsr_strength: 2,
+};
+
+function countGameUpscalerMods(gs: ConfigMap | undefined): number {
+  if (!gs) return 0;
+  let n = 0;
+  if (gs.fsr4_rdna3) n += 1;
+  if (gs.upscaler_dll_upgrade) n += 1;
+  if (gs.dlss_nvapi) n += 1;
+  if (gs.force_render_res && gs.force_render_res !== "native") n += 1;
+  if (gs.gamescope_upscaler && gs.gamescope_upscaler !== "default") n += 1;
+  if (Number(gs.cas_sharpen ?? 0) > 0) n += 1;
+  if (gs.wine_fsr && gs.wine_fsr !== "off") n += 1;
+  return n;
+}
+
+function setSteamAppResolutionOverride(appId: string | null, resVal: string): boolean {
+  if (!appId || appId === "_default") return false;
+  try {
+    const sc: any = (window as any).SteamClient;
+    if (sc?.Apps?.SetAppResolutionOverride) {
+      const target = !resVal || resVal === "native" ? "Default" : resVal;
+      sc.Apps.SetAppResolutionOverride(Number(appId), target);
+      return true;
+    }
+  } catch {
+    // Ignore if SteamClient API unavailable
+  }
+  return false;
+}
+
+function getLiveRouterApp(): { app_id: string; name: string } | null {
+  try {
+    const mainApp: any = Router?.MainRunningApp;
+    const rawId = mainApp?.appid ?? Router?.MainRunningAppID;
+    if (rawId && Number(rawId) > 0) {
+      return {
+        app_id: String(rawId),
+        name: String(mainApp?.display_name || mainApp?.sort_as || `App ${rawId}`),
+      };
+    }
+  } catch {
+    // Ignore if Router store is unavailable
+  }
+  return null;
+}
+
 function OptmlPanel() {
+  const [activeTab, setActiveTab] = useState<"hardware" | "proton" | "status">("hardware");
   const [data, setData] = useState<FullState | null>(null);
   const [draft, setDraft] = useState<ConfigMap>({});
+  const [optimisticGameUpscalers, setOptimisticGameUpscalers] = useState<Record<string, ConfigMap>>({});
   const [persistMode, setPersistMode] = useState<boolean>(true);
   const [instantApply, setInstantApply] = useState<boolean>(true);
-  const [liveMonitor, setLiveMonitor] = useState<boolean>(false);
-  const [panelVisible, setPanelVisible] = useState<boolean>(true);
   const [applying, setApplying] = useState<boolean>(false);
+
+  // Custom preset UI state
+  const [presetsOpen, setPresetsOpen] = useState<boolean>(false);
+  const [saveFormOpen, setSaveFormOpen] = useState<boolean>(false);
+  const [newPresetName, setNewPresetName] = useState<string>("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState<string>("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const presetsTriggerRef = useRef<HTMLDivElement | null>(null);
   const busyRef = useRef<boolean>(false);
+  const prevGeStatusRef = useRef<string>("idle");
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDraftRef = useRef<ConfigMap>({});
 
@@ -586,6 +876,10 @@ function OptmlPanel() {
       return;
     }
     setData(res.state);
+    const prState = res.state.proton_runtime;
+    if (prState?.game_upscalers) {
+      setOptimisticGameUpscalers({ ...prState.game_upscalers });
+    }
     if (overwriteDraft) {
       setDraft({ ...res.state.active_config });
       pendingDraftRef.current = { ...res.state.active_config };
@@ -595,74 +889,80 @@ function OptmlPanel() {
     }
   };
 
-  const refreshSnapshot = async (overwriteDraft = false) => {
+  const refreshState = async (overwriteDraft = false) => {
     if (busyRef.current) return;
     const res = await getStateRpc();
     syncFromResponse(res, overwriteDraft);
   };
 
-  // Detect strictly when QAM panel is actually visible on screen (zero polling during gameplay!)
   useEffect(() => {
     let mounted = true;
-    refreshSnapshot(true);
-
-    const el = rootRef.current;
-    let obs: IntersectionObserver | null = null;
-    if (el && typeof IntersectionObserver !== "undefined") {
-      obs = new IntersectionObserver(
-        (entries) => {
-          const vis = entries.some((e) => e.isIntersecting) && !document.hidden;
-          if (mounted) {
-            setPanelVisible(vis);
-            if (vis) {
-              // Take one fresh snapshot when user opens QAM tab
-              refreshSnapshot(false);
-            }
-          }
-        },
-        { threshold: 0.05 }
-      );
-      obs.observe(el);
-    }
+    refreshState(true);
 
     const onVisChange = () => {
-      if (!mounted) return;
-      const vis = !document.hidden;
-      setPanelVisible(vis);
-      if (vis) refreshSnapshot(false);
+      if (mounted && !document.hidden) {
+        refreshState(false);
+      }
     };
     document.addEventListener("visibilitychange", onVisChange);
 
     return () => {
       mounted = false;
-      obs?.disconnect();
       document.removeEventListener("visibilitychange", onVisChange);
       if (debounceTimer.current) clearTimeout(debounceTimer.current);
     };
   }, []);
 
-  // Optional live monitor ONLY runs when explicitly toggled ON AND the QAM menu is actively visible!
+  const geStatus = data?.ge_install?.status ?? "idle";
+  const geBusy =
+    geStatus === "checking" ||
+    geStatus === "downloading" ||
+    geStatus === "verifying" ||
+    geStatus === "extracting";
+
+  // Poll progress strictly while a GE-Proton installation is actively running
   useEffect(() => {
-    if (!liveMonitor || !panelVisible) return;
+    const prev = prevGeStatusRef.current;
+    if (prev !== geStatus) {
+      prevGeStatusRef.current = geStatus;
+      const wasActive =
+        prev === "checking" ||
+        prev === "downloading" ||
+        prev === "verifying" ||
+        prev === "extracting";
+      if (wasActive && geStatus === "done") {
+        const already = Boolean(data?.ge_install?.already_present);
+        toaster.toast({
+          title: already
+            ? `Up to Date (${data?.ge_install?.tag || "GE-Proton"})`
+            : `GE-Proton Installed (${data?.ge_install?.tag || "Latest"})`,
+          body: data?.ge_install?.detail || "Installed into Steam compatibilitytools.d.",
+        });
+      } else if (wasActive && geStatus === "error") {
+        toaster.toast({
+          title: "GE-Proton Install Failed",
+          body: data?.ge_install?.detail || "Unknown download error.",
+        });
+      }
+    }
+    if (!geBusy) return;
     let mounted = true;
     const iv = setInterval(async () => {
-      if (!mounted || busyRef.current || document.hidden) return;
+      if (!mounted || busyRef.current) return;
       const res = await getStateRpc();
-      if (mounted && res.ok && res.state && !busyRef.current) {
-        setData(res.state);
-      }
-    }, 2500);
+      if (mounted) syncFromResponse(res, false);
+    }, 1200);
     return () => {
       mounted = false;
       clearInterval(iv);
     };
-  }, [liveMonitor, panelVisible]);
+  }, [geStatus, geBusy]);
 
   if (!data) {
     return (
       <PanelSection title="OPTML Tuning">
         <PanelSectionRow>
-          <div style={{ fontSize: "12px", opacity: 0.8 }}>Loading hardware snapshot...</div>
+          <div style={{ fontSize: "12px", opacity: 0.8 }}>Loading configuration...</div>
         </PanelSectionRow>
       </PanelSection>
     );
@@ -670,6 +970,9 @@ function OptmlPanel() {
 
   const activeCfg = data.active_config;
   const stockCfg = data.stock;
+  const userPresets = data.user_presets ?? [];
+  const defaultNextName = nextDefaultPresetName(userPresets);
+  const activeMatchingPreset = userPresets.find((p) => configsMatch(p.config, draft, stockCfg));
   const dirtyKeys = Object.keys(draft).filter((k) => draft[k] !== activeCfg[k]);
   const countModified = (prefix: string) =>
     Object.keys(draft).filter((k) => k.startsWith(prefix) && draft[k] !== stockCfg[k]).length;
@@ -714,6 +1017,127 @@ function OptmlPanel() {
     }
   };
 
+  const closePresetsPanel = () => {
+    const triggerEl = presetsTriggerRef.current;
+    const scroller = findScrollParent(triggerEl);
+    const savedTop = scroller ? scroller.scrollTop : null;
+    setPresetsOpen(false);
+    setRenamingId(null);
+    setConfirmDeleteId(null);
+    const restore = () => {
+      if (scroller && savedTop !== null) scroller.scrollTop = savedTop;
+      focusGamepadNode(triggerEl);
+    };
+    requestAnimationFrame(() => {
+      restore();
+      setTimeout(restore, 30);
+    });
+  };
+
+  const onSaveNewPreset = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setApplying(true);
+    try {
+      const chosenName = newPresetName.trim();
+      const res = await savePresetRpc(draft, chosenName, null);
+      syncFromResponse(res, false);
+      if (res.ok) {
+        const savedLabel = res.preset?.name || chosenName || defaultNextName;
+        setNewPresetName("");
+        setSaveFormOpen(false);
+        toaster.toast({
+          title: `Preset Saved: ${savedLabel}`,
+          body: "Current settings stored in custom presets.",
+        });
+      }
+    } finally {
+      busyRef.current = false;
+      setApplying(false);
+    }
+  };
+
+  const onOverwritePreset = async (preset: UserPreset) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setApplying(true);
+    try {
+      const res = await savePresetRpc(draft, preset.name, preset.id);
+      syncFromResponse(res, false);
+      if (res.ok) {
+        toaster.toast({
+          title: `Updated: ${preset.name}`,
+          body: "Preset overwritten with current slider values.",
+        });
+      }
+    } finally {
+      busyRef.current = false;
+      setApplying(false);
+    }
+  };
+
+  const onLoadPreset = async (preset: UserPreset) => {
+    if (busyRef.current) return;
+    if (debounceTimer.current) clearTimeout(debounceTimer.current);
+    busyRef.current = true;
+    setApplying(true);
+    try {
+      const res = await loadPresetRpc(preset.id, persistMode);
+      syncFromResponse(res, true);
+      if (res.ok) {
+        toaster.toast({
+          title: `Loaded: ${preset.name}`,
+          body: persistMode ? "Applied & saved persistently." : "Applied temporarily until reboot.",
+        });
+        closePresetsPanel();
+      }
+    } finally {
+      busyRef.current = false;
+      setApplying(false);
+    }
+  };
+
+  const onConfirmRename = async (presetId: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setApplying(true);
+    try {
+      const res = await renamePresetRpc(presetId, renameText.trim());
+      syncFromResponse(res, false);
+      if (res.ok) {
+        setRenamingId(null);
+        setRenameText("");
+        toaster.toast({
+          title: "Preset Renamed",
+          body: res.preset?.name ? `Renamed to "${res.preset.name}".` : "Preset name updated.",
+        });
+      }
+    } finally {
+      busyRef.current = false;
+      setApplying(false);
+    }
+  };
+
+  const onConfirmDelete = async (preset: UserPreset) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setApplying(true);
+    try {
+      const res = await deletePresetRpc(preset.id);
+      syncFromResponse(res, false);
+      if (res.ok) {
+        setConfirmDeleteId(null);
+        toaster.toast({
+          title: `Deleted: ${preset.name}`,
+          body: "Custom preset removed.",
+        });
+      }
+    } finally {
+      busyRef.current = false;
+      setApplying(false);
+    }
+  };
+
   const onResetStock = async () => {
     if (busyRef.current) return;
     if (debounceTimer.current) clearTimeout(debounceTimer.current);
@@ -725,7 +1149,7 @@ function OptmlPanel() {
       if (res.ok) {
         toaster.toast({
           title: "OPTML Reset to Stock",
-          body: "All GPU, CPU, fan, PCIe, SSD & kernel settings restored to factory defaults.",
+          body: "Active settings restored to factory defaults (saved custom presets kept).",
         });
       }
     } finally {
@@ -734,39 +1158,22 @@ function OptmlPanel() {
     }
   };
 
-  const onSelectPreset = async (presetName: string) => {
-    if (busyRef.current) return;
-    if (debounceTimer.current) clearTimeout(debounceTimer.current);
-    busyRef.current = true;
-    setApplying(true);
-    try {
-      const res = await applyPresetRpc(presetName, persistMode);
-      syncFromResponse(res, true);
-      if (res.ok) {
-        toaster.toast({
-          title: `Preset: ${presetName}`,
-          body: persistMode ? "Applied & saved persistently." : "Applied temporarily until reboot.",
-        });
-      }
-    } finally {
-      busyRef.current = false;
-      setApplying(false);
-    }
-  };
-
-  const onToggleOverdriveBoot = async (enable: boolean) => {
+  const onToggleBootFlag = async (
+    flagKey: "overdrive" | "hdmi-frl" | "srso",
+    enable: boolean,
+    msgOn: string,
+    msgOff: string
+  ) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setApplying(true);
     try {
-      const res = await setOverdriveBootRpc(enable);
+      const res = await setBootFlagRpc(flagKey, enable);
       syncFromResponse(res, false);
       if (res.ok) {
         toaster.toast({
           title: "Bootloader Updated [Reboot Required]",
-          body: enable
-            ? "GPU OverDrive enabled in GRUB. Reboot to activate."
-            : "GPU OverDrive removed from GRUB. Reboot to return to stock mask.",
+          body: enable ? msgOn : msgOff,
         });
       }
     } finally {
@@ -775,24 +1182,257 @@ function OptmlPanel() {
     }
   };
 
+  const onInstallGeProton = async () => {
+    if (geBusy) return;
+    const res = await installGeProtonRpc();
+    syncFromResponse(res, false);
+  };
+
+  const onRestartSteam = async () => {
+    const res = await restartSteamClientRpc();
+    if (res.ok) {
+      toaster.toast({
+        title: "Restarting Steam Client...",
+        body: "Steam is reloading compatibilitytools.d so GE-Proton appears in Compatibility.",
+      });
+    } else if (res.error) {
+      toaster.toast({ title: "Steam Restart Error", body: res.error });
+    }
+  };
+
+  const onResetProtonTab = async () => {
+    const next = { ...draft };
+    for (const k of Object.keys(stockCfg)) {
+      if (k.startsWith("proton.")) {
+        next[k] = stockCfg[k];
+      }
+    }
+    setDraft(next);
+    pendingDraftRef.current = next;
+    await commitDraft(next, persistMode, false);
+    toaster.toast({
+      title: "Global Proton Tweaks Reset",
+      body: "Global Vulkan & Proton options restored to stock.",
+    });
+  };
+
   const g = data.gpu;
-  const c = data.cpu;
-  const s = data.system;
+  const b = data.boot ?? {
+    srso_off_active: false,
+    grub_srso_off: false,
+    reboot_required_for_srso: false,
+    dcfeaturemask: "0x2",
+    hdmi_frl_active: false,
+    grub_hdmi_frl: false,
+    reboot_required_for_hdmi_frl: false,
+  };
+  const pr = data.proton_runtime ?? {
+    installed_protons: [],
+    ge_protons: [],
+    has_ge_or_custom: false,
+    ntsync_available: true,
+    mesa_anti_lag_available: true,
+    running_app_id: null,
+    running_app_name: "",
+    game_upscalers: {},
+    game_upscaler_names: {},
+    upscaler_defaults: DEFAULT_GAME_UPSCALER,
+  };
+  const geInfo = data.ge_install ?? { status: "idle", pct: 0, detail: "", tag: "" };
+
+  const routerApp = getLiveRouterApp();
+  const savedNames = pr.game_upscaler_names ?? {};
+  const liveRunningAppId = routerApp?.app_id || pr.running_app_id || null;
+  const upscalerScopeKey = liveRunningAppId || "_default";
+  const activeGameTitle = liveRunningAppId
+    ? (routerApp && routerApp.app_id === liveRunningAppId ? routerApp.name : "") ||
+      pr.running_app_name ||
+      savedNames[liveRunningAppId] ||
+      `App ${liveRunningAppId}`
+    : "Global Default";
+
+  const upscalerDefaults = pr.upscaler_defaults ?? DEFAULT_GAME_UPSCALER;
+  const globalDefaultUpscaler: ConfigMap = {
+    ...upscalerDefaults,
+    ...(optimisticGameUpscalers["_default"] ?? {}),
+  };
+  const hasGameSpecificOverride = Boolean(
+    liveRunningAppId && optimisticGameUpscalers[liveRunningAppId] !== undefined
+  );
+  const activeGameUpscaler: ConfigMap = liveRunningAppId
+    ? hasGameSpecificOverride
+      ? { ...upscalerDefaults, ...optimisticGameUpscalers[liveRunningAppId] }
+      : { ...globalDefaultUpscaler }
+    : { ...globalDefaultUpscaler };
+
+  const updateScopedUpscaler = async (key: string, value: any) => {
+    const nextCfg = { ...activeGameUpscaler, [key]: value };
+    // Auto-select FSR 1 spatial filter when forcing a sub-native render resolution if filter is still on 'default'
+    const updates: ConfigMap = { [key]: value };
+    if (
+      key === "force_render_res" &&
+      value !== "native" &&
+      (!activeGameUpscaler.gamescope_upscaler || activeGameUpscaler.gamescope_upscaler === "default")
+    ) {
+      nextCfg.gamescope_upscaler = "fsr";
+      updates.gamescope_upscaler = "fsr";
+    }
+    if (key === "force_render_res" && liveRunningAppId) {
+      const appliedInSteam = setSteamAppResolutionOverride(liveRunningAppId, String(value));
+      if (appliedInSteam) {
+        toaster.toast({
+          title: value === "native" ? "Native Resolution Restored" : `Render Res Set: ${value}`,
+          body: "Saved in Steam Game Properties — restart the game once for the new render resolution to take effect.",
+        });
+      }
+    }
+    setOptimisticGameUpscalers((prev) => ({
+      ...prev,
+      [upscalerScopeKey]: nextCfg,
+    }));
+    const res = await updateGameUpscalerRpc(
+      upscalerScopeKey,
+      updates,
+      liveRunningAppId ? activeGameTitle : "Global Default"
+    );
+    if (!res.ok && res.error) {
+      toaster.toast({ title: "Upscaler Error", body: res.error });
+    } else if (res.state) {
+      setData(res.state);
+      if (res.state.proton_runtime?.game_upscalers) {
+        setOptimisticGameUpscalers({ ...res.state.proton_runtime.game_upscalers });
+      }
+    }
+  };
+
+  const resetCurrentGameToDefault = async () => {
+    if (!liveRunningAppId) return;
+    const defRes = String(globalDefaultUpscaler.force_render_res || "native");
+    setSteamAppResolutionOverride(liveRunningAppId, defRes);
+    setOptimisticGameUpscalers((prev) => {
+      const copy = { ...prev };
+      delete copy[liveRunningAppId];
+      return copy;
+    });
+    const res = await resetGameUpscalerRpc(liveRunningAppId);
+    if (res.ok && res.state) {
+      setData(res.state);
+      if (res.state.proton_runtime?.game_upscalers) {
+        setOptimisticGameUpscalers({ ...res.state.proton_runtime.game_upscalers });
+      }
+      toaster.toast({
+        title: "Reverted to Global Default",
+        body: `${activeGameTitle} now uses your Global Default upscaler settings.`,
+      });
+    }
+  };
+
+  // Auto-apply Global Default's forced render resolution to newly opened games that have no per-game override
+  useEffect(() => {
+    if (!liveRunningAppId || hasGameSpecificOverride) return;
+    const defRes = String(globalDefaultUpscaler.force_render_res || "native");
+    if (defRes !== "native") {
+      try {
+        const sc: any = (window as any).SteamClient;
+        if (sc?.Apps?.GetResolutionOverrideForApp && sc?.Apps?.SetAppResolutionOverride) {
+          sc.Apps.GetResolutionOverrideForApp(Number(liveRunningAppId)).then((cur: string) => {
+            if (!cur || cur === "Default") {
+              sc.Apps.SetAppResolutionOverride(Number(liveRunningAppId), defRes);
+            }
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }, [liveRunningAppId, hasGameSpecificOverride, globalDefaultUpscaler.force_render_res]);
+
+  const currentGameUpscalerMods = countGameUpscalerMods(activeGameUpscaler);
+  const hasGe = pr.has_ge_or_custom;
+  const geReqHint = "Requires Step 1 above: Click 'Install Latest GE-Proton' first.";
+  const hwModifiedCount = Object.keys(draft).filter(
+    (k) => !k.startsWith("proton.") && draft[k] !== stockCfg[k]
+  ).length;
+  const protonVulkanCount = [
+    "proton.vkd3d_8gb_vram",
+    "proton.radv_nircache",
+    "proton.radv_transfer_queue",
+    "proton.shader_cache_gb",
+    "proton.mesa_anti_lag",
+  ].filter((k) => draft[k] !== stockCfg[k]).length;
+  const protonSyncCount = [
+    "proton.ntsync",
+    "proton.wayland",
+    "proton.wayland_hdr",
+    "proton.dxvk_frame_pace",
+  ].filter((k) => draft[k] !== stockCfg[k]).length;
+  const protonTabBadgeCount = currentGameUpscalerMods + protonVulkanCount + protonSyncCount;
+  const showHwApplyButton =
+    !instantApply || dirtyKeys.length > 0 || (data.is_temp_active && persistMode);
 
   const manualSysFan = draft["fan.system_rpm"] !== "auto" && draft["fan.system_rpm"] !== undefined;
   const stapmTimeSlider = draft["cpu.stapm_time_s"] === "auto" ? 0 : Number(draft["cpu.stapm_time_s"]);
   const slowTimeSlider = draft["cpu.slow_time_s"] === "auto" ? 0 : Number(draft["cpu.slow_time_s"]);
 
-  const sclkLabel =
-    (g.sclk_mhz ?? 0) > 0
-      ? g.gfxoff_sleep
-        ? `${g.sclk_mhz} MHz (Idle)`
-        : `${g.sclk_mhz} MHz`
-      : "GFXOFF";
-  const fmt1 = (v: number | undefined, fallback = 0) => Number(v ?? fallback).toFixed(1);
-  const fmt0 = (v: number | undefined, fallback = 0) => Math.round(Number(v ?? fallback));
+  const presetBadgeText = activeMatchingPreset
+    ? `● ${activeMatchingPreset.name} (${userPresets.length})`
+    : userPresets.length > 0
+    ? `${userPresets.length} saved`
+    : "None saved";
+
+  const diag: ActiveDiagnostics = data.diagnostics ?? {
+    running_app_id: liveRunningAppId,
+    running_app_name: activeGameTitle,
+    hardware_items: [],
+    game_items: [],
+  };
+  const diagWarningCount =
+    diag.hardware_items.filter((i) => i.status === "inactive").length +
+    diag.game_items.filter((i) => i.status === "inactive").length;
 
   const sliderCss = `
+    .optml-tab-row {
+      display: flex !important;
+      gap: 4px !important;
+      background: rgba(255, 255, 255, 0.06) !important;
+      padding: 4px !important;
+      border-radius: 8px !important;
+    }
+    .optml-tab-btn {
+      flex: 1 1 0 !important;
+      min-width: 0 !important;
+      padding: 7px 4px !important;
+      font-size: 11.5px !important;
+      font-weight: 600 !important;
+      text-align: center !important;
+      white-space: nowrap !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      border-radius: 6px !important;
+      border: 2px solid transparent !important;
+      background: rgba(255, 255, 255, 0.04) !important;
+      color: rgba(255, 255, 255, 0.72) !important;
+      cursor: pointer !important;
+      user-select: none !important;
+      box-sizing: border-box !important;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease !important;
+    }
+    .optml-tab-btn.is-active {
+      background: rgba(16, 185, 129, 0.22) !important;
+      color: #6ee7b7 !important;
+      border-bottom-color: #34d399 !important;
+      font-weight: 700 !important;
+    }
+    .optml-tab-btn.optml-tab-focused,
+    .optml-tab-btn.gpfocus,
+    .optml-tab-btn:focus,
+    .optml-tab-btn:focus-visible {
+      background: #ffffff !important;
+      color: #0f172a !important;
+      border-color: #34d399 !important;
+      box-shadow: 0 0 0 2px rgba(110, 231, 183, 0.65) !important;
+      outline: none !important;
+    }
     .optml-root .${gamepadDialogClasses.FieldLabelRow} {
       display: flex !important;
       align-items: baseline !important;
@@ -829,86 +1469,346 @@ function OptmlPanel() {
     <div ref={rootRef} className="optml-root">
       <style>{sliderCss}</style>
 
-      <PanelSection title="Hardware Snapshot">
-        <PanelSectionRow>
-          <div
-            style={{
-              background: "rgba(255, 255, 255, 0.06)",
-              borderRadius: "6px",
-              padding: "8px 10px",
-              fontSize: "11px",
-              lineHeight: "1.45",
-              width: "100%",
-              boxSizing: "border-box",
+      <div style={{ padding: "6px 12px 4px 12px" }}>
+        <Focusable flow-children="row" className="optml-tab-row">
+          <Focusable
+            tabIndex={0}
+            focusClassName="optml-tab-focused"
+            className={`optml-tab-btn${activeTab === "hardware" ? " is-active" : ""}`}
+            onActivate={() => setActiveTab("hardware")}
+            onClick={() => setActiveTab("hardware")}
+          >
+            {hwModifiedCount > 0 ? `Hardware • ${hwModifiedCount}` : "Hardware"}
+          </Focusable>
+          <Focusable
+            tabIndex={0}
+            focusClassName="optml-tab-focused"
+            className={`optml-tab-btn${activeTab === "proton" ? " is-active" : ""}`}
+            onActivate={() => setActiveTab("proton")}
+            onClick={() => setActiveTab("proton")}
+          >
+            {protonTabBadgeCount > 0 ? `Proton • ${protonTabBadgeCount}` : "Proton"}
+          </Focusable>
+          <Focusable
+            tabIndex={0}
+            focusClassName="optml-tab-focused"
+            className={`optml-tab-btn${activeTab === "status" ? " is-active" : ""}`}
+            onActivate={() => {
+              setActiveTab("status");
+              refreshState(false);
+            }}
+            onClick={() => {
+              setActiveTab("status");
+              refreshState(false);
             }}
           >
-            <div>
-              <strong>GPU:</strong> {sclkLabel} | VRAM {g.mclk_mhz ?? 0} MHz |{" "}
-              {g.vddgfx_mv ?? 0} mV | {fmt1(g.power_avg_w)}/{fmt0(g.power_cap_w, 110)}W
+            {diagWarningCount > 0 ? `Status ⚠ ${diagWarningCount}` : "Status"}
+          </Focusable>
+        </Focusable>
+      </div>
+
+      {activeTab === "hardware" ? (
+        <>
+      <PanelSection title="Presets & Apply Mode">
+        {data.last_safe_reason && (
+          <PanelSectionRow>
+            <div
+              style={{
+                background: "rgba(248, 113, 113, 0.14)",
+                border: "1px solid rgba(248, 113, 113, 0.45)",
+                borderRadius: "6px",
+                padding: "6px 8px",
+                fontSize: "11px",
+                color: "#fca5a5",
+                width: "100%",
+                boxSizing: "border-box",
+              }}
+            >
+              Safe-Mode Rollback: {data.last_safe_reason}
             </div>
-            <div>
-              <strong>GPU Temps:</strong> Edge {fmt0(g.temp_edge_c)}°C | Hot {fmt0(g.temp_hotspot_c)}°C | VRAM{" "}
-              {fmt0(g.temp_vram_c)}°C
-            </div>
-            <div>
-              <strong>CPU Power:</strong> STAPM {fmt1(c.stapm_val)}/{fmt0(c.stapm_limit, 28)}W | Slow{" "}
-              {fmt1(c.slow_val)}/{fmt0(c.slow_limit, 41)}W | Fast {fmt1(c.fast_val)}/{fmt0(c.fast_limit, 51)}W
-            </div>
-            <div>
-              <strong>Sys:</strong> CPU {fmt1(c.thm_val)}°C | Fan {s.fan_rpm} RPM |{" "}
-              {data.is_temp_active ? (
-                <span style={{ color: "#ffcc4d" }}>Temp Test</span>
-              ) : (
-                <span style={{ color: "#6ee7b7" }}>Persistent</span>
-              )}
-              {applying ? " (Applying...)" : ""}
-            </div>
-            {data.last_safe_reason && (
-              <div style={{ color: "#f87171", marginTop: "4px" }}>
-                Safe-Mode Rollback: {data.last_safe_reason}
+          </PanelSectionRow>
+        )}
+
+        {showHwApplyButton && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={applying}
+              onClick={() => commitDraft(draft, persistMode, true)}
+            >
+              {applying
+                ? "Applying..."
+                : dirtyKeys.length > 0
+                ? `Apply ${dirtyKeys.length} Change(s) Now (${persistMode ? "Persistent" : "Temp"})`
+                : data.is_temp_active && persistMode
+                ? "Save Active Temp Settings Persistently"
+                : `Apply Settings (${persistMode ? "Persistent" : "Temp"})`}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+
+        <PanelSectionRow>
+          <div style={{ width: "100%" }}>
+            <Field
+              ref={presetsTriggerRef}
+              label="Saved Custom Presets"
+              description={
+                activeMatchingPreset
+                  ? `Active: ${activeMatchingPreset.name} — ${summarizePreset(activeMatchingPreset.config, stockCfg)}`
+                  : "Load, overwrite, rename, or delete your own saved presets"
+              }
+              focusable={true}
+              highlightOnFocus={true}
+              childrenLayout="below"
+              bottomSeparator={presetsOpen ? "none" : "standard"}
+              onActivate={() => {
+                if (presetsOpen) closePresetsPanel();
+                else setPresetsOpen(true);
+              }}
+              onClick={() => {
+                if (presetsOpen) closePresetsPanel();
+                else setPresetsOpen(true);
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  background: presetsOpen ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.09)",
+                  borderRadius: "4px",
+                  padding: "6px 10px",
+                  fontSize: "12px",
+                  fontWeight: 500,
+                }}
+              >
+                <span>{presetBadgeText}</span>
+                <span style={{ opacity: 0.75, marginLeft: "8px" }}>{presetsOpen ? "▲" : "▼"}</span>
               </div>
+            </Field>
+
+            {presetsOpen && (
+              <Focusable
+                flow-children="column"
+                onCancel={(e: CustomEvent) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  closePresetsPanel();
+                }}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                  padding: "6px 0 10px 8px",
+                  borderLeft: "2px solid rgba(110, 231, 183, 0.55)",
+                  marginBottom: "6px",
+                }}
+              >
+                {userPresets.length === 0 ? (
+                  <div style={{ fontSize: "11px", opacity: 0.8, padding: "4px 6px" }}>
+                    No custom presets saved yet. Adjust any settings and click "+ Save Current as Preset" below.
+                  </div>
+                ) : (
+                  userPresets.map((p) => {
+                    const isMatched = configsMatch(p.config, draft, stockCfg);
+                    const isRenaming = renamingId === p.id;
+                    const isDeleting = confirmDeleteId === p.id;
+                    return (
+                      <div
+                        key={p.id}
+                        style={{
+                          background: "rgba(255,255,255,0.04)",
+                          borderRadius: "6px",
+                          padding: "6px",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "5px",
+                        }}
+                      >
+                        <DialogButton
+                          style={{
+                            textAlign: "left",
+                            padding: "7px 10px",
+                            background: isMatched ? "rgba(110, 231, 183, 0.18)" : undefined,
+                          }}
+                          onClick={(e: MouseEvent) => {
+                            e.stopPropagation();
+                            onLoadPreset(p);
+                          }}
+                        >
+                          <div style={{ fontSize: "12px", fontWeight: 600 }}>
+                            {isMatched ? `● ${p.name}` : p.name}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: "10.5px",
+                              opacity: 0.8,
+                              fontWeight: 400,
+                              lineHeight: "1.3",
+                              marginTop: "2px",
+                              whiteSpace: "normal",
+                            }}
+                          >
+                            {summarizePreset(p.config, stockCfg)}
+                          </div>
+                        </DialogButton>
+
+                        {isRenaming ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                            <TextField
+                              label="New Name"
+                              placeholder={p.name}
+                              value={renameText}
+                              onChange={(e) => setRenameText((e?.target as HTMLInputElement)?.value ?? "")}
+                            />
+                            <Focusable flow-children="row" style={{ display: "flex", gap: "6px" }}>
+                              <DialogButton
+                                style={{ flex: 1, padding: "5px 8px", fontSize: "11px", minWidth: 0 }}
+                                onClick={(e: MouseEvent) => {
+                                  e.stopPropagation();
+                                  onConfirmRename(p.id);
+                                }}
+                              >
+                                Save Name
+                              </DialogButton>
+                              <DialogButton
+                                style={{ flex: 1, padding: "5px 8px", fontSize: "11px", minWidth: 0 }}
+                                onClick={(e: MouseEvent) => {
+                                  e.stopPropagation();
+                                  setRenamingId(null);
+                                }}
+                              >
+                                Cancel
+                              </DialogButton>
+                            </Focusable>
+                          </div>
+                        ) : isDeleting ? (
+                          <Focusable flow-children="row" style={{ display: "flex", gap: "6px" }}>
+                            <DialogButton
+                              style={{
+                                flex: 1,
+                                padding: "5px 8px",
+                                fontSize: "11px",
+                                minWidth: 0,
+                                background: "rgba(239, 68, 68, 0.32)",
+                              }}
+                              onClick={(e: MouseEvent) => {
+                                e.stopPropagation();
+                                onConfirmDelete(p);
+                              }}
+                            >
+                              Confirm Delete
+                            </DialogButton>
+                            <DialogButton
+                              style={{ flex: 1, padding: "5px 8px", fontSize: "11px", minWidth: 0 }}
+                              onClick={(e: MouseEvent) => {
+                                e.stopPropagation();
+                                setConfirmDeleteId(null);
+                              }}
+                            >
+                              Cancel
+                            </DialogButton>
+                          </Focusable>
+                        ) : (
+                          <Focusable flow-children="row" style={{ display: "flex", gap: "5px" }}>
+                            <DialogButton
+                              style={{ flex: 1, padding: "4px 6px", fontSize: "10.5px", minWidth: 0 }}
+                              onClick={(e: MouseEvent) => {
+                                e.stopPropagation();
+                                onOverwritePreset(p);
+                              }}
+                            >
+                              Overwrite
+                            </DialogButton>
+                            <DialogButton
+                              style={{ flex: 1, padding: "4px 6px", fontSize: "10.5px", minWidth: 0 }}
+                              onClick={(e: MouseEvent) => {
+                                e.stopPropagation();
+                                setConfirmDeleteId(null);
+                                setRenamingId(p.id);
+                                setRenameText(p.name);
+                              }}
+                            >
+                              Rename
+                            </DialogButton>
+                            <DialogButton
+                              style={{ flex: 1, padding: "4px 6px", fontSize: "10.5px", minWidth: 0 }}
+                              onClick={(e: MouseEvent) => {
+                                e.stopPropagation();
+                                setRenamingId(null);
+                                setConfirmDeleteId(p.id);
+                              }}
+                            >
+                              Delete
+                            </DialogButton>
+                          </Focusable>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </Focusable>
             )}
           </div>
         </PanelSectionRow>
 
         <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => refreshSnapshot(false)}>
-            Refresh Telemetry Snapshot
-          </ButtonItem>
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Live Monitor (While Menu Open)"
-            description="OFF = zero polling (0% game overhead). ON = updates every 2.5s strictly while this menu is open."
-            checked={liveMonitor}
-            onChange={(val) => setLiveMonitor(val)}
-          />
-        </PanelSectionRow>
-      </PanelSection>
-
-      <PanelSection title="Quick Actions & Mode">
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={() => commitDraft(draft, persistMode, true)}
-          >
-            {dirtyKeys.length > 0
-              ? `Apply ${dirtyKeys.length} Change(s) Now (${persistMode ? "Persistent" : "Temp"})`
-              : data.is_temp_active && persistMode
-              ? "Save Active Temp Settings Persistently"
-              : "Apply / Re-Verify Settings"}
-          </ButtonItem>
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <InlineSelectField
-            label="Load Tuning Preset"
-            description="1-click performance, quiet-efficiency, or eco profile"
-            options={PRESET_OPTIONS}
-            placeholder="Choose Preset..."
-            onSelect={onSelectPreset}
-          />
+          {!saveFormOpen ? (
+            <ButtonItem
+              layout="below"
+              onClick={() => {
+                setNewPresetName("");
+                setSaveFormOpen(true);
+              }}
+            >
+              + Save Current as Preset...
+            </ButtonItem>
+          ) : (
+            <Focusable
+              flow-children="column"
+              onCancel={(e: CustomEvent) => {
+                e.stopPropagation();
+                e.preventDefault();
+                setSaveFormOpen(false);
+              }}
+              style={{
+                width: "100%",
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                padding: "6px 0 8px 8px",
+                borderLeft: "2px solid rgba(110, 231, 183, 0.55)",
+              }}
+            >
+              <TextField
+                label="Preset Name (Optional)"
+                description={`Leave empty to save automatically as "${defaultNextName}"`}
+                placeholder={defaultNextName}
+                value={newPresetName}
+                onChange={(e) => setNewPresetName((e?.target as HTMLInputElement)?.value ?? "")}
+              />
+              <Focusable flow-children="row" style={{ display: "flex", gap: "6px" }}>
+                <DialogButton
+                  style={{
+                    flex: 2,
+                    padding: "6px 8px",
+                    fontSize: "11.5px",
+                    minWidth: 0,
+                    background: "rgba(110, 231, 183, 0.22)",
+                  }}
+                  onClick={onSaveNewPreset}
+                >
+                  {`Save "${newPresetName.trim() || defaultNextName}"`}
+                </DialogButton>
+                <DialogButton
+                  style={{ flex: 1, padding: "6px 8px", fontSize: "11.5px", minWidth: 0 }}
+                  onClick={() => setSaveFormOpen(false)}
+                >
+                  Cancel
+                </DialogButton>
+              </Focusable>
+            </Focusable>
+          )}
         </PanelSectionRow>
 
         <PanelSectionRow>
@@ -1037,7 +1937,7 @@ function OptmlPanel() {
         </PanelSectionRow>
       </AccordionSection>
 
-      <AccordionSection title="CPU, Scheduler & Hybrid" modifiedCount={countModified("cpu.")} defaultOpen={true}>
+      <AccordionSection title="CPU, Scheduler & Hybrid" modifiedCount={countModified("cpu.")} defaultOpen={false}>
         <PanelSectionRow>
           <InlineSelectField
             label="Hybrid Scheduler (scx_lavd)"
@@ -1053,6 +1953,15 @@ function OptmlPanel() {
             description="Confines Steam browser, audio & OS daemons to 4x Zen 4c cores so 2x 4.86 GHz Zen 4 stay free for games."
             checked={Boolean(draft["cpu.hybrid_pin_background"])}
             onChange={(v) => updateField("cpu.hybrid_pin_background", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Offload Hardware IRQs to Zen 4c"
+            description="Routes USB controller, network, GPU & NVMe-admin interrupts to Zen 4c to prevent mid-frame Zen 4 preemption."
+            checked={Boolean(draft["cpu.irq_pin_zen4c"])}
+            onChange={(v) => updateField("cpu.irq_pin_zen4c", v)}
           />
         </PanelSectionRow>
 
@@ -1239,10 +2148,20 @@ function OptmlPanel() {
         modifiedCount={
           countModified("ssd.") +
           (draft["sys.swappiness"] !== stockCfg["sys.swappiness"] ? 1 : 0) +
+          (draft["sys.mem_latency_tune"] !== stockCfg["sys.mem_latency_tune"] ? 1 : 0) +
           (draft["sys.thp"] !== stockCfg["sys.thp"] ? 1 : 0)
         }
-        defaultOpen={true}
+        defaultOpen={false}
       >
+        <PanelSectionRow>
+          <ToggleField
+            label="Memory & I/O Anti-Stutter"
+            description="Disables proactive THP compaction spikes (compaction=0, page_lock=1) & bounds dirty writeback bursts (256/64 MB)."
+            checked={Boolean(draft["sys.mem_latency_tune"])}
+            onChange={(v) => updateField("sys.mem_latency_tune", v)}
+          />
+        </PanelSectionRow>
+
         <PanelSectionRow>
           <ToggleField
             label="SSD Wear Guard (noatime + TRIM)"
@@ -1306,9 +2225,11 @@ function OptmlPanel() {
           countModified("fan.") +
           (draft["sys.pcie_aspm"] !== stockCfg["sys.pcie_aspm"] ? 1 : 0) +
           (draft["sys.nmi_watchdog"] !== stockCfg["sys.nmi_watchdog"] ? 1 : 0) +
+          (draft["sys.trim_bg_services"] !== stockCfg["sys.trim_bg_services"] ? 1 : 0) +
+          (draft["sys.cpu_power_sensor_fix"] !== stockCfg["sys.cpu_power_sensor_fix"] ? 1 : 0) +
           (draft["sys.split_lock_mitigate"] !== stockCfg["sys.split_lock_mitigate"] ? 1 : 0)
         }
-        defaultOpen={true}
+        defaultOpen={false}
       >
         <PanelSectionRow>
           <ToggleField
@@ -1356,6 +2277,24 @@ function OptmlPanel() {
 
         <PanelSectionRow>
           <ToggleField
+            label="Pause Debug & Print Daemons"
+            description="Stops non-essential background services (gpu-trace, devkit, log-submitter & CUPS print server) to save RAM & wakeups."
+            checked={Boolean(draft["sys.trim_bg_services"])}
+            onChange={(v) => updateField("sys.trim_bg_services", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Fix SteamOS Overlay 0.0W CPU Sensor"
+            description="ON (Default) grants mangoapp read-only access to AMD RAPL energy_uj so the Steam Performance Overlay shows real CPU Wattage instead of 0.0W."
+            checked={Boolean(draft["sys.cpu_power_sensor_fix"] ?? true)}
+            onChange={(v) => updateField("sys.cpu_power_sensor_fix", v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
             label="Split-Lock Mitigation"
             description="Keep OFF (0) so unaligned instructions in Windows/Proton games aren't throttled."
             checked={Number(draft["sys.split_lock_mitigate"] ?? 0) === 1}
@@ -1364,17 +2303,70 @@ function OptmlPanel() {
         </PanelSectionRow>
       </AccordionSection>
 
-      <AccordionSection title="Bootloader [Reboot Req.]" defaultOpen={false}>
+      <AccordionSection
+        title="Bootloader [Reboot Req.]"
+        modifiedCount={
+          (g.grub_od_enabled ? 1 : 0) +
+          (b.grub_hdmi_frl ? 1 : 0) +
+          (b.grub_srso_off ? 1 : 0)
+        }
+        defaultOpen={false}
+      >
         <PanelSectionRow>
           <ToggleField
             label="GPU OverDrive Unlock [Reboot Req.]"
             description={`Unlocks GPU UV/clock sliders via amdgpu.ppfeaturemask=0xfff7ffff in GRUB (Active: ${g.ppfeaturemask}).`}
             checked={g.grub_od_enabled}
-            onChange={onToggleOverdriveBoot}
+            onChange={(en) =>
+              onToggleBootFlag(
+                "overdrive",
+                en,
+                "GPU OverDrive enabled in GRUB. Reboot to activate.",
+                "GPU OverDrive removed from GRUB. Reboot for stock mask."
+              )
+            }
           />
         </PanelSectionRow>
 
-        {g.reboot_required_for_od && (
+        <PanelSectionRow>
+          <ToggleField
+            label="HDMI 2.1 FRL >60Hz Unlock [Reboot Req.]"
+            description={`Unlocks native HDMI 2.1 FRL 48 Gbps + DSC (120–360Hz at 1440p/4K/UWQHD) via amdgpu.dcfeaturemask=0x402 (Active: ${
+              b.hdmi_frl_active ? "FRL Active" : `TMDS 600MHz (${b.dcfeaturemask ?? "0x2"})`
+            }).`}
+            checked={Boolean(b.grub_hdmi_frl)}
+            onChange={(en) =>
+              onToggleBootFlag(
+                "hdmi-frl",
+                en,
+                "HDMI 2.1 FRL + DSC unlocked in GRUB (amdgpu.dcfeaturemask=0x402). Reboot to unlock 120–360Hz!",
+                "HDMI 2.1 FRL removed from GRUB. Reboot to return to stock TMDS."
+              )
+            }
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Zen 4 SRSO Bypass [Reboot Req.]"
+            description={`Disables Zen 4 Safe-RET thunk overhead (spec_rstack_overflow=off) for +2–6% CPU syscall/draw-call throughput (Active: ${
+              b.srso_off_active ? "Bypassed" : "Safe RET"
+            }).`}
+            checked={b.grub_srso_off}
+            onChange={(en) =>
+              onToggleBootFlag(
+                "srso",
+                en,
+                "Zen 4 SRSO bypass (spec_rstack_overflow=off) enabled in GRUB. Reboot to activate.",
+                "Zen 4 SRSO bypass removed from GRUB. Reboot to restore Safe RET."
+              )
+            }
+          />
+        </PanelSectionRow>
+
+        {(g.reboot_required_for_od ||
+          b.reboot_required_for_hdmi_frl ||
+          b.reboot_required_for_srso) && (
           <PanelSectionRow>
             <ButtonItem layout="below" onClick={() => rebootSystemRpc()}>
               Reboot Now to Apply Bootloader Change
@@ -1390,6 +2382,641 @@ function OptmlPanel() {
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
+        </>
+      ) : activeTab === "proton" ? (
+        <>
+          <PanelSection title="1. Proton Runtime (Prerequisite)">
+            <PanelSectionRow>
+              <div
+                style={{
+                  background: !hasGe || pr.steam_restart_required_for_ge
+                    ? "rgba(251, 191, 36, 0.12)"
+                    : "rgba(16, 185, 129, 0.11)",
+                  border: `1px solid ${
+                    !hasGe || pr.steam_restart_required_for_ge
+                      ? "rgba(251, 191, 36, 0.42)"
+                      : "rgba(52, 211, 153, 0.35)"
+                  }`,
+                  borderRadius: "6px",
+                  padding: "7px 9px",
+                  fontSize: "10.8px",
+                  lineHeight: "1.4",
+                  width: "100%",
+                  boxSizing: "border-box",
+                }}
+              >
+                {hasGe ? (
+                  <>
+                    <div
+                      style={{
+                        color: pr.steam_restart_required_for_ge ? "#fbbf24" : "#6ee7b7",
+                        fontWeight: 700,
+                      }}
+                    >
+                      {pr.steam_restart_required_for_ge
+                        ? `⚠ Steam Restart Needed for ${(pr.ge_protons ?? []).join(", ")}`
+                        : `✓ GE-Proton Ready: ${(pr.ge_protons ?? []).join(", ")}`}
+                    </div>
+                    <div style={{ opacity: 0.88, marginTop: "3px" }}>
+                      {pr.steam_restart_required_for_ge ? (
+                        <>
+                          GE-Proton is installed & verified on disk, but Steam only scans{" "}
+                          <code>compatibilitytools.d</code> at startup. Click{" "}
+                          <b>Restart Steam Client</b> below once so it appears in Compatibility!
+                        </>
+                      ) : (
+                        <>
+                          How to activate per game: Library → Game <b>⚙️ (Gear)</b> →{" "}
+                          <b>Properties…</b> → <b>Compatibility</b> → check{" "}
+                          <i>Force the use of a specific Steam Play compatibility tool</i> → select{" "}
+                          <b>{(pr.ge_protons ?? [])[0] || "GE-Proton"}</b>.
+                        </>
+                      )}
+                    </div>
+                    {!geBusy && geInfo.status === "done" && geInfo.detail && (
+                      <div style={{ color: "#93c5fd", marginTop: "4px", fontSize: "10.4px" }}>
+                        {geInfo.detail}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div style={{ color: "#fbbf24", fontWeight: 700 }}>
+                      Step 1 Required: GE-Proton Not Installed
+                    </div>
+                    <div style={{ opacity: 0.88, marginTop: "2px" }}>
+                      Currently only {pr.installed_protons.join(", ") || "Valve Proton"} is installed. Install GE-Proton below to unlock FSR 4, CAS sharpening, DLL upgrades & Native Wayland.
+                    </div>
+                  </>
+                )}
+
+                {geBusy && (
+                  <div style={{ marginTop: "6px" }}>
+                    <div style={{ fontSize: "10.5px", color: "#93c5fd", marginBottom: "3px" }}>
+                      {geInfo.detail || "Installing GE-Proton..."} ({geInfo.pct}%)
+                    </div>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: "5px",
+                        background: "rgba(255,255,255,0.14)",
+                        borderRadius: "3px",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${Math.max(4, Math.min(100, geInfo.pct))}%`,
+                          height: "100%",
+                          background: "#34d399",
+                          transition: "width 0.3s ease",
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {geInfo.status === "error" && geInfo.detail && (
+                  <div style={{ color: "#fca5a5", marginTop: "5px", fontSize: "10.5px" }}>
+                    Error: {geInfo.detail}
+                  </div>
+                )}
+              </div>
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ButtonItem layout="below" disabled={geBusy} onClick={onInstallGeProton}>
+                {geBusy
+                  ? `Checking / Installing (${geInfo.pct}%)...`
+                  : hasGe
+                  ? "Verify / Check for GE-Proton Update"
+                  : "Install Latest GE-Proton (~500 MB)"}
+              </ButtonItem>
+            </PanelSectionRow>
+
+            {hasGe && pr.steam_restart_required_for_ge && (
+              <PanelSectionRow>
+                <ButtonItem layout="below" onClick={onRestartSteam}>
+                  Restart Steam Client Now (Load GE-Proton)
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
+          </PanelSection>
+
+          <AccordionSection
+            title="2. Upscaling (Game / Default)"
+            modifiedCount={currentGameUpscalerMods}
+            defaultOpen={true}
+          >
+            <PanelSectionRow>
+              <div
+                style={{
+                  background: liveRunningAppId
+                    ? "rgba(16, 185, 129, 0.12)"
+                    : "rgba(255, 255, 255, 0.06)",
+                  border: `1px solid ${
+                    liveRunningAppId
+                      ? "rgba(52, 211, 153, 0.35)"
+                      : "rgba(255, 255, 255, 0.14)"
+                  }`,
+                  borderRadius: "6px",
+                  padding: "6px 9px",
+                  fontSize: "10.8px",
+                  lineHeight: "1.38",
+                  width: "100%",
+                  boxSizing: "border-box",
+                }}
+              >
+                {liveRunningAppId ? (
+                  <>
+                    <div style={{ color: "#6ee7b7", fontWeight: 700 }}>
+                      Active Game: {activeGameTitle}
+                    </div>
+                    <div style={{ opacity: 0.84, marginTop: "2px" }}>
+                      {hasGameSpecificOverride
+                        ? "Custom settings saved for this game (applied automatically on game start)."
+                        : "Currently using Global Default — toggle any option to customize only this game."}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ color: "#e5e7eb", fontWeight: 700 }}>
+                      Scope: Global Default (No Game Open)
+                    </div>
+                    <div style={{ opacity: 0.82, marginTop: "2px" }}>
+                      Applies automatically to every game where you haven't set game-specific overrides.
+                    </div>
+                  </>
+                )}
+              </div>
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <InlineSelectField
+                label="Force Render Resolution (Any Game)"
+                description="Forces sub-native rendering in games WITHOUT built-in FSR/DLSS (e.g. Hades II) so Gamescope can upscale to full monitor resolution"
+                options={FORCE_RENDER_RES_OPTIONS}
+                value={activeGameUpscaler.force_render_res ?? "native"}
+                onSelect={(val) => updateScopedUpscaler("force_render_res", val)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <InlineSelectField
+                label="Universal Spatial Upscaler (Gamescope)"
+                description="Hardware spatial upscaler applied immediately whenever game renders below display resolution (works with ANY Proton)"
+                options={GAMESCOPE_UPSCALER_OPTIONS}
+                value={activeGameUpscaler.gamescope_upscaler ?? "default"}
+                onSelect={(val) => updateScopedUpscaler("gamescope_upscaler", val)}
+              />
+            </PanelSectionRow>
+
+            {activeGameUpscaler.gamescope_upscaler &&
+              ["fsr", "nis", "sgsr"].includes(String(activeGameUpscaler.gamescope_upscaler)) && (
+                <PanelSectionRow>
+                  <SliderField
+                    label="↳ Gamescope Upscaler Sharpness"
+                    description="0 = maximum sharpness, 5 = crisp default, 20 = softest."
+                    value={Number(activeGameUpscaler.gamescope_sharpness ?? 5)}
+                    min={0}
+                    max={20}
+                    step={1}
+                    showValue={true}
+                    resetValue={5}
+                    onChange={(v) => updateScopedUpscaler("gamescope_sharpness", v)}
+                  />
+                </PanelSectionRow>
+              )}
+
+            <PanelSectionRow>
+              <SliderField
+                label="Universal FidelityFX CAS Sharpen"
+                description={
+                  hasGe
+                    ? "Vulkan swapchain Contrast Adaptive Sharpening via vkBasalt — works in ANY game even at 100% native resolution (0% = Off, 40–60% = crisp; requires GE-Proton)."
+                    : `🔒 ${geReqHint}`
+                }
+                disabled={!hasGe}
+                value={Number(activeGameUpscaler.cas_sharpen ?? 0)}
+                min={0}
+                max={100}
+                step={10}
+                valueSuffix="%"
+                showValue={true}
+                resetValue={0}
+                onChange={(v) => updateScopedUpscaler("cas_sharpen", v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="FSR 4 AI Upgrade (RDNA3 INT8)"
+                description={
+                  hasGe
+                    ? "Only for DX12 games WITH built-in FSR 3.1: upgrades FSR 3.1 to AI FSR 4 on Navi 33 (requires GE-Proton + game restart)."
+                    : geReqHint
+                }
+                disabled={!hasGe}
+                checked={Boolean(activeGameUpscaler.fsr4_rdna3)}
+                onChange={(v) => updateScopedUpscaler("fsr4_rdna3", v)}
+              />
+            </PanelSectionRow>
+
+            {hasGe && Boolean(activeGameUpscaler.fsr4_rdna3) && (
+              <PanelSectionRow>
+                <ToggleField
+                  label="↳ Show FSR 4 Watermark"
+                  description="Displays top-left confirmation overlay when FSR 4 is active in-game."
+                  checked={Boolean(activeGameUpscaler.fsr4_hud)}
+                  onChange={(v) => updateScopedUpscaler("fsr4_hud", v)}
+                />
+              </PanelSectionRow>
+            )}
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Upgrade Game FSR 3.1 & XeSS DLLs"
+                description={
+                  hasGe
+                    ? "Automatically replaces outdated game FSR 3.x & Intel XeSS DLLs with newest SDKs."
+                    : geReqHint
+                }
+                disabled={!hasGe}
+                checked={Boolean(activeGameUpscaler.upscaler_dll_upgrade)}
+                onChange={(v) => updateScopedUpscaler("upscaler_dll_upgrade", v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Unlock DLSS / NVAPI (OptiScaler Mods)"
+                description="Only enable if you installed OptiScaler or DLSS-to-FSR3 mod files inside that game's folder."
+                checked={Boolean(activeGameUpscaler.dlss_nvapi)}
+                onChange={(v) => updateScopedUpscaler("dlss_nvapi", v)}
+              />
+            </PanelSectionRow>
+
+            {hasGameSpecificOverride && (
+              <PanelSectionRow>
+                <ButtonItem layout="below" onClick={resetCurrentGameToDefault}>
+                  Reset This Game to Global Default
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
+          </AccordionSection>
+
+          <AccordionSection
+            title="3. Vulkan & 8 GB VRAM (Always Ready)"
+            modifiedCount={protonVulkanCount}
+            defaultOpen={true}
+          >
+            <PanelSectionRow>
+              <ToggleField
+                label="8 GB VRAM ReBAR Spill Guard"
+                description="Works in all Proton versions: sets VKD3D_CONFIG=no_upload_hvv in DX12 to save 0.5–1.2 GB of your 8 GB VRAM."
+                checked={Boolean(draft["proton.vkd3d_8gb_vram"])}
+                onChange={(v) => updateField("proton.vkd3d_8gb_vram", v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="RADV NIR Shader Cache (nircache)"
+                description="Caches compiled Mesa 26 RADV shader intermediates to cut pipeline-compile stutters."
+                checked={Boolean(draft["proton.radv_nircache"])}
+                onChange={(v) => updateField("proton.radv_nircache", v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Async GPU DMA Queue (transfer_queue)"
+                description="Uses Navi 33's dedicated SDMA engines for background Vulkan texture streaming."
+                checked={Boolean(draft["proton.radv_transfer_queue"])}
+                onChange={(v) => updateField("proton.radv_transfer_queue", v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <InlineSelectField
+                label="Mesa Shader Cache Size"
+                options={SHADER_CACHE_OPTIONS}
+                value={draft["proton.shader_cache_gb"] ?? "default"}
+                onSelect={(val) => updateField("proton.shader_cache_gb", val)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <InlineSelectField
+                label="AMD Vulkan Anti-Lag 2"
+                description={
+                  activeGameUpscaler.fsr4_rdna3 && hasGe
+                    ? "Auto-bypassed when FSR 4 is active to prevent Anti-Lag 2 + FSR 4 conflicts"
+                    : "System-wide Vulkan latency reduction"
+                }
+                options={ANTI_LAG_OPTIONS}
+                value={draft["proton.mesa_anti_lag"] ?? "auto"}
+                disabled={!pr.mesa_anti_lag_available}
+                disabledReason="VkLayer_MESA_anti_lag not found on system."
+                onSelect={(val) => updateField("proton.mesa_anti_lag", val)}
+              />
+            </PanelSectionRow>
+          </AccordionSection>
+
+          <AccordionSection
+            title="4. Sync, Wayland & Frame Pacer"
+            modifiedCount={protonSyncCount}
+            defaultOpen={false}
+          >
+            <PanelSectionRow>
+              <ToggleField
+                label="Kernel 7.2 NTSync"
+                description={
+                  !pr.ntsync_available
+                    ? "Unavailable: /dev/ntsync kernel device not found."
+                    : "Works in Proton 11 & GE-Proton: uses SteamOS's native /dev/ntsync driver for lower CPU sync overhead."
+                }
+                disabled={!pr.ntsync_available}
+                checked={Boolean(draft["proton.ntsync"])}
+                onChange={(v) => updateField("proton.ntsync", v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Native Wine Wayland Driver"
+                description={
+                  hasGe
+                    ? "Bypasses Xwayland translation via PROTON_ENABLE_WAYLAND=1 for lower display latency."
+                    : geReqHint
+                }
+                disabled={!hasGe}
+                checked={Boolean(draft["proton.wayland"])}
+                onChange={(v) => updateField("proton.wayland", v)}
+              />
+            </PanelSectionRow>
+
+            {hasGe && Boolean(draft["proton.wayland"]) && (
+              <PanelSectionRow>
+                <ToggleField
+                  label="↳ Wayland Vulkan HDR"
+                  description="Enables PROTON_ENABLE_HDR=1 when running under the native Wine Wayland driver."
+                  checked={Boolean(draft["proton.wayland_hdr"])}
+                  onChange={(v) => updateField("proton.wayland_hdr", v)}
+                />
+              </PanelSectionRow>
+            )}
+
+            <PanelSectionRow>
+              <InlineSelectField
+                label="Driver Frame Pacing & Latency"
+                description="Works in all Proton versions (DXVK / VKD3D)"
+                options={DXVK_PACE_OPTIONS}
+                value={draft["proton.dxvk_frame_pace"] ?? "off"}
+                onSelect={(val) => updateField("proton.dxvk_frame_pace", val)}
+              />
+            </PanelSectionRow>
+          </AccordionSection>
+
+          {(!instantApply && dirtyKeys.length > 0) && (
+            <PanelSection>
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  disabled={applying}
+                  onClick={() => commitDraft(draft, persistMode, true)}
+                >
+                  {applying
+                    ? "Applying..."
+                    : `Apply ${dirtyKeys.length} Global Change(s)`}
+                </ButtonItem>
+              </PanelSectionRow>
+            </PanelSection>
+          )}
+
+          <PanelSection title="Reset Global Proton">
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={onResetProtonTab}>
+                Reset Steps 3 & 4 to Stock
+              </ButtonItem>
+            </PanelSectionRow>
+          </PanelSection>
+        </>
+      ) : (
+        <>
+          <PanelSection title="Live Game & Runtime Overview">
+            <PanelSectionRow>
+              <div
+                style={{
+                  background: diag.game_pid
+                    ? "rgba(16, 185, 129, 0.12)"
+                    : "rgba(255, 255, 255, 0.05)",
+                  border: `1px solid ${
+                    diag.game_pid
+                      ? "rgba(52, 211, 153, 0.35)"
+                      : "rgba(255, 255, 255, 0.14)"
+                  }`,
+                  borderRadius: "6px",
+                  padding: "8px 10px",
+                  fontSize: "10.8px",
+                  lineHeight: "1.42",
+                  width: "100%",
+                  boxSizing: "border-box",
+                }}
+              >
+                {diag.game_pid ? (
+                  <>
+                    <div style={{ color: "#6ee7b7", fontWeight: 700, fontSize: "11.5px" }}>
+                      ● Running: {activeGameTitle} ({diag.game_exe || `PID ${diag.game_pid}`})
+                    </div>
+                    <div style={{ marginTop: "4px", opacity: 0.9 }}>
+                      <div>
+                        <b>Proton:</b> {diag.proton_used || "Default Proton"}{" "}
+                        {diag.is_ge_proton_used ? "(Custom/GE ✓)" : "(Stock Valve)"}
+                      </div>
+                      <div>
+                        <b>Graphics API:</b> {diag.graphics_api || "Vulkan"}
+                      </div>
+                      {(diag.window_res || diag.display_res) && (
+                        <div>
+                          <b>Render → Display:</b> {diag.window_res || "?"} →{" "}
+                          {diag.display_res || "Auto"}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ color: "#e5e7eb", fontWeight: 700, fontSize: "11.3px" }}>
+                      ○ No Game Currently Running
+                    </div>
+                    <div style={{ marginTop: "3px", opacity: 0.84 }}>
+                      Hardware settings below show live kernel/SMU state. Launch any game and open this tab to verify which Proton, Upscaler & Vulkan options are actively hooking the game process.
+                    </div>
+                  </>
+                )}
+              </div>
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={() => refreshState(false)}>
+                Refresh Live Diagnostics
+              </ButtonItem>
+            </PanelSectionRow>
+          </PanelSection>
+
+          <PanelSection title="Proton, Upscaler & Game Effect">
+            {diag.game_items.map((item, idx) => {
+              const badgeColor =
+                item.status === "active"
+                  ? "#6ee7b7"
+                  : item.status === "inactive"
+                  ? "#fbbf24"
+                  : item.status === "standby"
+                  ? "#93c5fd"
+                  : "rgba(255,255,255,0.45)";
+              const badgeText =
+                item.status === "active"
+                  ? "✓ ACTIVE"
+                  : item.status === "inactive"
+                  ? "⚠ NOT ACTIVE"
+                  : item.status === "standby"
+                  ? "◷ ARMED"
+                  : "OFF";
+              const borderCol =
+                item.status === "inactive"
+                  ? "rgba(251, 191, 36, 0.4)"
+                  : item.status === "active"
+                  ? "rgba(52, 211, 153, 0.3)"
+                  : "rgba(255, 255, 255, 0.1)";
+              return (
+                <PanelSectionRow key={`gm-${idx}`}>
+                  <div
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      background:
+                        item.status === "inactive"
+                          ? "rgba(251, 191, 36, 0.09)"
+                          : "rgba(255, 255, 255, 0.04)",
+                      border: `1px solid ${borderCol}`,
+                      borderRadius: "6px",
+                      padding: "6px 8px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: "6px",
+                        fontSize: "11.3px",
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span style={{ minWidth: 0, overflowWrap: "break-word" }}>{item.label}</span>
+                      <span
+                        style={{
+                          color: badgeColor,
+                          fontSize: "10px",
+                          fontWeight: 700,
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {badgeText}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "10.3px",
+                        lineHeight: "1.35",
+                        opacity: item.status === "off" ? 0.6 : 0.88,
+                        marginTop: "3px",
+                      }}
+                    >
+                      {item.detail}
+                    </div>
+                  </div>
+                </PanelSectionRow>
+              );
+            })}
+          </PanelSection>
+
+          <PanelSection title="Hardware & OS Effect">
+            {diag.hardware_items.map((item, idx) => {
+              const badgeColor =
+                item.status === "active"
+                  ? "#6ee7b7"
+                  : item.status === "inactive"
+                  ? "#fbbf24"
+                  : "rgba(255,255,255,0.45)";
+              const badgeText =
+                item.status === "active"
+                  ? "✓ ACTIVE"
+                  : item.status === "inactive"
+                  ? "⚠ NOT ACTIVE"
+                  : "STOCK";
+              return (
+                <PanelSectionRow key={`hw-${idx}`}>
+                  <div
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      background:
+                        item.status === "inactive"
+                          ? "rgba(251, 191, 36, 0.09)"
+                          : "rgba(255, 255, 255, 0.04)",
+                      border: `1px solid ${
+                        item.status === "inactive"
+                          ? "rgba(251, 191, 36, 0.4)"
+                          : item.status === "active"
+                          ? "rgba(52, 211, 153, 0.28)"
+                          : "rgba(255, 255, 255, 0.1)"
+                      }`,
+                      borderRadius: "6px",
+                      padding: "6px 8px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: "6px",
+                        fontSize: "11.3px",
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span>{item.label}</span>
+                      <span
+                        style={{
+                          color: badgeColor,
+                          fontSize: "10px",
+                          fontWeight: 700,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {badgeText}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "10.3px",
+                        lineHeight: "1.35",
+                        opacity: item.status === "off" ? 0.6 : 0.88,
+                        marginTop: "3px",
+                      }}
+                    >
+                      {item.detail}
+                    </div>
+                  </div>
+                </PanelSectionRow>
+              );
+            })}
+          </PanelSection>
+        </>
+      )}
     </div>
   );
 }

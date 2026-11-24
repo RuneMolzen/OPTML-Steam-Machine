@@ -50,8 +50,9 @@ Because the 4 disabled GPU Compute Units are physically fused off via on-die OTP
 - **2× Zen 4 Classic:** `Core 0` (`CPU 0, 6`) & `Core 4` (`CPU 4, 10`) → **`highest_perf = 196` = `4863.5 MHz`**
 - **4× Zen 4c Dense:** `Core 1, 2, 3, 5` (`CPU 1,7 / 2,8 / 3,9 / 5,11`) → **`highest_perf = 144` = `3573.2 MHz`** (`-1.29 GHz` / `-26.5%` lower Fmax!)
 - **Live Software Optimizations (implemented in `optml`):**
-  1. **Background Isolation (`cpu.hybrid_pin_background=true`):** Pins `steamwebhelper`, `PluginLoader`, PipeWire audio, and OS daemons to the 4 Zen 4c cores (`1-3,5,7-9,11`), keeping the **4.86 GHz Zen 4 cores (`0,4,6,10`)** clear for primary game/render threads.
-  2. **EPP (`cpu.epp=performance`):** Eliminates frequency ramp-up latency in `amd_pstate`.
+  1. **Background Isolation (`cpu.hybrid_pin_background=true`) & IRQ Offload (`cpu.irq_pin_zen4c=true`):** Pins `steamwebhelper`, `PluginLoader`, PipeWire audio, debug/OS daemons, and hardware I/O interrupts (`xhci_hcd`, network, `amdgpu`, `nvme0q0`) to the 4 Zen 4c cores (`1-3,5,7-9,11`), keeping the **4.86 GHz Zen 4 cores (`0,4,6,10`)** dedicated to primary game/render threads.
+  2. **EPP (`cpu.epp=performance`) & Zen 4 SRSO Bypass (`spec_rstack_overflow=off`):** Eliminates frequency ramp-up latency in `amd_pstate` and removes Zen 4 `Safe RET` kernel return-thunk overhead (+2–6% CPU syscall/draw-call throughput).
+  3. **Memory/I/O Latency & Daemon Trimming (`sys.mem_latency_tune=true`, `sys.trim_bg_services=true`):** Disables proactive THP background page-compaction stalls (`vm.compaction_proactiveness=0`, `vm.page_lock_unfairness=1`), caps dirty writeback bursts (`256/64 MiB`), and pauses non-essential debug/print daemons (`gpu-trace`, `steamos-devkit`, `steamos-log-submitter`, `cups`). Note that Valve's Neptune `7.2.7` kernel already enables `MGLRU (0x0007)`, `/dev/ntsync`, `amd_iommu=off`, `Resizable BAR (8 GiB)`, and `dmemcg-booster`.
 
 ### B. CPU SMU Power, Current & Time Constants (`SMU 76.3.0`)
 - Verified live SMU ceilings via `MP1` (`0x03B10528`): `STAPM` up to **`30 W`** (stock `28 W`), `PPT Slow` up to **`43 W`** (stock `41 W`), `PPT Fast` up to **`53 W`** (stock `51 W`), plus full control over **`stapm_time` (`0x18`, up to `3600 s`)** to sustain the `43 W` Slow PPT budget far longer during extended gaming sessions.
