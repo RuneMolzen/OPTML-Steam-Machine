@@ -5,6 +5,6 @@
   "api_version": 1,
   "publish": {
     "tags": ["performance", "overclock", "undervolt", "gpu", "cpu", "fsr", "proton", "root"],
-    "description": "Hardware OverDrive (GPU UV/OC, Hybrid Zen4/Zen4c, HDMI 2.1 FRL Unlock) & Per-Game Proton/FSR 4 Optimization Suite for Valve Steam Machine (Fremont)."
+    "description": "Fail-safe Hardware OverDrive (GPU UV/OC, Hybrid Zen4/Zen4c) & Per-Game Proton/FSR 4 Optimization Suite for Valve Steam Machine (Fremont)."
   }
 }
