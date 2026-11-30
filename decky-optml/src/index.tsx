@@ -22,7 +22,7 @@ type ConfigMap = Record<string, any>;
 type Opt = [data: string, label: string, hint: string];
 
 interface UserPreset { id: string; name: string; config: ConfigMap; }
-interface DiagItem { label: string; status: "active" | "standby" | "inactive" | "off"; detail: string; }
+interface DiagItem { label: string; status: "active" | "standby" | "inactive" | "na" | "off"; detail: string; }
 interface FullState {
   config: ConfigMap;
   active_config: ConfigMap;
@@ -350,8 +350,9 @@ function DiagCard({ item, stockLabel = "OFF" }: { item: DiagItem; stockLabel?: s
     active: ["#6ee7b7", "✓ ACTIVE", "rgba(52,211,153,.3)", "rgba(255,255,255,.04)"],
     inactive: ["#fbbf24", "⚠ NOT ACTIVE", "rgba(251,191,36,.4)", "rgba(251,191,36,.09)"],
     standby: ["#93c5fd", "◷ ARMED", "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"],
+    na: ["rgba(148,163,184,.9)", "— N/A", "rgba(255,255,255,.12)", "rgba(255,255,255,.03)"],
     off: ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"],
-  }[item.status];
+  }[item.status] ?? ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"];
   return (
     <PanelSectionRow>
       <div style={{ width: "100%", boxSizing: "border-box", background: map[3], border: `1px solid ${map[2]}`, borderRadius: 6, padding: "6px 8px" }}>

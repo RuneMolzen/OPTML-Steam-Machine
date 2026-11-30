@@ -98,11 +98,13 @@ if _bak.is_file():
     except Exception: pass
 _eff = dict(_optml_global_env)
 _aid = (_os.environ.get("SteamAppId") or _os.environ.get("SteamGameId") or "").strip()
-_gu = _Path("/etc/optml/game_upscalers.json")
-if _gu.is_file():
+_fres = "native"
+_gu = next((_p for _p in (_Path(_os.path.expanduser("~")) / ".config/optml/game_upscalers.json", _Path("/etc/optml/game_upscalers.json")) if _p.is_file()), None)
+if _gu is not None:
     try:
         _g = _json.loads(_gu.read_text("utf-8")).get("games", {})
         _gs = ((_g.get(_aid) if (_aid and _aid != "0" and _aid in _g) else _g.get("_default")) or {}).get("settings") or {}
+        _fres = str(_gs.get("force_render_res") or "native")
         if _gs.get("fsr4_rdna3"):
             _eff.update({"PROTON_FSR4_UPGRADE": "1", "PROTON_FSR4_RDNA3_UPGRADE": "1", "DXIL_SPIRV_CONFIG": "wmma_rdna3_workaround", "DISABLE_LAYER_MESA_ANTI_LAG": "1"})
             _eff.pop("ENABLE_LAYER_MESA_ANTI_LAG", None)
@@ -116,12 +118,15 @@ if _gu.is_file():
             _cf.write_text(f"effects = cas\\ncasSharpness = {max(0.05, min(1.0, round(_cas / 100.0, 2))):.2f}\\ntoggleKey = Home\\nenableOnLaunch = True\\n", "utf-8")
             _eff.update({"ENABLE_VKBASALT": "1", "VKBASALT_CONFIG_FILE": str(_cf)})
         _flt = _gs.get("gamescope_upscaler", "default")
-        if _Path("/usr/bin/gamescopectl").is_file() and _flt != "default":
+        _gctl = next((_p for _p in ("/usr/bin/gamescopectl", "/run/host/usr/bin/gamescopectl") if _Path(_p).is_file()), None)
+        if _gctl and _flt != "default":
             _ge = {**_os.environ, "XDG_RUNTIME_DIR": _os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{_os.getuid()}"), "WAYLAND_DISPLAY": "gamescope-0"}
-            _sp.Popen(["/usr/bin/gamescopectl", "scaling_filter", _flt], env=_ge, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+            _sp.Popen([_gctl, "scaling_filter", _flt], env=_ge, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
             if _flt in ("fsr", "nis", "sgsr"):
-                _sp.Popen(["/usr/bin/gamescopectl", "scaling_sharpness", str(int(_gs.get("gamescope_sharpness", 5)))], env=_ge, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                _sp.Popen([_gctl, "scaling_sharpness", str(int(_gs.get("gamescope_sharpness", 5)))], env=_ge, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
     except Exception: pass
+if _eff.get("PROTON_ENABLE_WAYLAND") == "1" and _fres == "native" and not _os.environ.get("WAYLAND_DISPLAY") and _os.environ.get("GAMESCOPE_WAYLAND_DISPLAY"):
+    _eff["WAYLAND_DISPLAY"] = _os.environ["GAMESCOPE_WAYLAND_DISPLAY"]
 if _eff.get("ENABLE_LAYER_MESA_ANTI_LAG") == "1":
     _eff.setdefault("DXVK_LATENCY_SLEEP", "1"); _eff.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "1")
 user_settings.update(_eff)
@@ -322,6 +327,23 @@ def load_game_upscalers() -> dict[str, dict[str, Any]]:
         return {}
 
 
+def _mirror_upscalers_home(cleaned: dict[str, dict[str, Any]]) -> None:
+    """Mirror game_upscalers.json into ~/.config/optml/ so pressure-vessel Steam containers can read it."""
+    try:
+        uid, gid, home = _deck_user()
+        dst = home / ".config" / "optml" / "game_upscalers.json"
+        if cleaned:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.chown(home / ".config", uid, gid)
+            os.chown(dst.parent, uid, gid)
+            _atomic_json(dst, {"games": cleaned})
+            os.chown(dst, uid, gid)
+        else:
+            dst.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def save_game_upscalers(games: dict[str, dict[str, Any]]) -> None:
     cleaned = {
         k: {"name": str(v.get("name") or "")[:80], "settings": norm}
@@ -332,6 +354,7 @@ def save_game_upscalers(games: dict[str, dict[str, Any]]) -> None:
         _atomic_json(UPSCALERS_PATH, {"games": cleaned})
     else:
         UPSCALERS_PATH.unlink(missing_ok=True)
+    _mirror_upscalers_home(cleaned)
 
 
 def _steam_roots() -> list[Path]:
@@ -487,6 +510,7 @@ def _build_proton_env(cfg: dict[str, Any]) -> dict[str, str]:
 def apply_proton_settings(cfg: dict[str, Any]) -> list[str]:
     warnings: list[str] = []
     env, saved = _build_proton_env(cfg), load_game_upscalers()
+    _mirror_upscalers_home(saved)
     any_fsr4 = any(e.get("settings", {}).get("fsr4_rdna3") for e in saved.values())
     keep_hook = bool(env) or bool(saved)
     uid, gid, home = _deck_user()
@@ -1005,6 +1029,7 @@ def _write_unclean(val: int) -> None:
 
 def reset_all(reset_bootloader: bool = False) -> list[str]:
     UPSCALERS_PATH.unlink(missing_ok=True)
+    _mirror_upscalers_home({})
     cfg = stock_config()
     warnings = apply_config(cfg, force_od_reset=True)
     apply_gamescope_live({})
@@ -1044,7 +1069,33 @@ def boot_or_resume_apply(boot_mode: bool) -> None:
     apply_config(cfg, force_od_reset=False)
 
 
+_LAST_GS_APPLIED: tuple[int | None, str, int] = (None, "", -1)
+
+
+def _xrandr_current(disp: str) -> str:
+    if not Path("/usr/bin/xrandr").is_file():
+        return ""
+    try:
+        out = subprocess.run(["sudo", "-n", "-u", "deck", "env", f"DISPLAY={disp}", "/usr/bin/xrandr"], capture_output=True, text=True, timeout=1.0).stdout
+        if m := re.search(r"current\s+(\d{3,5})\s*x\s*(\d{3,5})", out):
+            return f"{m.group(1)}x{m.group(2)}"
+    except Exception:
+        pass
+    return ""
+
+
+def _drm_active_mode() -> str:
+    for st_p in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+        p = Path(st_p).parent
+        if _read(p / "status") == "connected" and _read(p / "enabled") == "enabled":
+            mode = _read(p / "modes").splitlines()
+            if mode and re.fullmatch(r"\d{3,5}x\d{3,5}", mode[0].strip()):
+                return mode[0].strip()
+    return ""
+
+
 def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
+    global _LAST_GS_APPLIED
     gdev = _gpu_dev()
     boot_info, gpu_base = get_boot_state(gdev)
     aid, aname = detect_running_app()
@@ -1061,7 +1112,7 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
                     continue
                 cmd = (p / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
                 if not proton and (m := re.search(r"/(?:common|compatibilitytools\.d)/([^/]+)/proton\b", cmd)):
-                    proton = m.group(1)
+                    proton = m.group(1).strip("'\"")
                 lc = cmd.lower()
                 if ".exe" not in lc or any(s in lc for s in ("steam.exe", "crashpad", "services.exe", "plugplay.exe", "svchost.exe", "rpcss.exe", "conhost.exe", "winedevice.exe", "tabtip.exe")):
                     continue
@@ -1072,22 +1123,34 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
                 continue
         if cands:
             _, pid, exe, penv = max(cands, key=lambda x: x[0])
-            proton = proton or next((Path(pt).name for pt in penv.get("STEAM_COMPAT_TOOL_PATHS", "").split(":") if "proton" in pt.lower() or "cachy" in pt.lower()), "")
+            proton = (proton or next((Path(pt).name for pt in penv.get("STEAM_COMPAT_TOOL_PATHS", "").split(":") if "proton" in pt.lower() or "cachy" in pt.lower()), "")).strip("'\"")
             libs = {ln.split()[-1].replace("\\", "/").split("/")[-1].lower() for ln in _read(Path(f"/proc/{pid}/maps")).splitlines() if len(ln.split()) >= 6}
             ntsync_fd = any(os.path.islink(f) and "ntsync" in os.readlink(f).lower() for f in glob.glob(f"/proc/{pid}/fd/*"))
             api = "DX12 (VKD3D)" if any("d3d12" in l or "vkd3d" in l for l in libs) else "DX11/9 (DXVK)" if any("d3d11" in l or "dxvk" in l for l in libs) else "Vulkan"
 
     is_ge = any(t in proton.lower() for t in ("ge-proton", "cachyos", "proton-em", "tkg"))
-    disp_res = m_mc.group(1) if (m_mc := re.search(r":(\d+x\d+@\d+)", _read(Path("/home/deck/.config/gamescope/modes.cfg")))) else ""
+    disp_res = (
+        (m_mc.group(1) if (m_mc := re.search(r":(\d+x\d+@\d+)", _read(Path("/home/deck/.config/gamescope/modes.cfg")))) else "")
+        or _xrandr_current(":0")
+        or _drm_active_mode()
+    )
     win_res = ""
     if aid and Path("/usr/bin/xwininfo").is_file():
-        for d in (":0", ":1"):
+        best_area = 0
+        for d in (":1", ":0"):
             try:
-                xw = subprocess.run(["xwininfo", "-root", "-tree"], env={**os.environ, "DISPLAY": d}, capture_output=True, text=True, timeout=1.0).stdout
-                if m_w := next((re.search(r"\b(\d{3,5}x\d{3,5})\+\d+\+\d+", ln) for ln in xw.splitlines() if f"steam_app_{aid}" in ln), None):
-                    win_res = m_w.group(1); break
+                xw = subprocess.run(["sudo", "-n", "-u", "deck", "env", f"DISPLAY={d}", "/usr/bin/xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=1.0).stdout
+                for ln in xw.splitlines():
+                    if f"steam_app_{aid}" in ln and (m_w := re.search(r"\b(\d{3,5})x(\d{3,5})\+\d+\+\d+", ln)):
+                        w, h = int(m_w.group(1)), int(m_w.group(2))
+                        if w * h > best_area:
+                            best_area, win_res = w * h, f"{w}x{h}"
+                if win_res:
+                    break
             except Exception:
                 pass
+    if aid and not win_res:
+        win_res = _xrandr_current(":1")
 
     hw: list[dict[str, str]] = []
     uv, sclk, mclk = cfg["gpu.vddgfx_offset_mv"], cfg["gpu.sclk_max_mhz"], cfg["gpu.mclk_max_mhz"]
@@ -1112,24 +1175,77 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
         hw.append({"label": "Zen 4 SRSO Bypass", "status": "active" if boot_info["srso_off_active"] else "inactive", "detail": "Active." if boot_info["srso_off_active"] else "Reboot required."})
 
     gs = normalize_upscaler(((saved.get(aid) if (aid and aid in saved) else saved.get("_default")) or {}).get("settings"))
-    gm: list[dict[str, str]] = []
-    def gitem(lbl: str, conf: bool, ok: bool, ok_m: str, bad_m: str, arm_m: str) -> None:
-        if conf:
-            gm.append({"label": lbl, "status": ("active" if ok else "inactive") if pid else "standby", "detail": (ok_m if ok else bad_m) if pid else arm_m})
-
     fres, gsup, dwh = gs["force_render_res"], gs["gamescope_upscaler"], (disp_res.split("@")[0] if disp_res else "")
-    gitem("Gamescope Upscaler", fres != "native" or gsup != "default", bool(win_res and dwh and win_res != dwh), f"{win_res} → {dwh} ({gsup.upper()})", "Rendering at native res — restart game or pick sub-native Render Res.", f"Armed ({fres}, {gsup.upper()})")
-    gitem("FidelityFX CAS", gs["cas_sharpen"] > 0, any("vkbasalt" in l for l in libs), f"Active ({gs['cas_sharpen']}%)", "Select GE-Proton & restart game." if not is_ge else "Restart game.", f"Armed ({gs['cas_sharpen']}%)")
-    gitem("FSR 4 AI (RDNA3)", bool(gs["fsr4_rdna3"]), is_ge and any(x in l for l in libs for x in ("amdxcffx", "amd_fidelityfx", "ffx_fsr")) and penv.get("PROTON_FSR4_UPGRADE") == "1", "Active (INT8).", "Requires GE-Proton + DX12 FSR 3.1 game.", "Armed (GE-Proton DX12).")
-    gitem("FSR 3.1 / XeSS DLLs", bool(gs["upscaler_dll_upgrade"]), is_ge and any(x in l for l in libs for x in ("amd_fidelityfx", "ffx_", "libxess")), "SDK DLL loaded.", "Requires GE-Proton + FSR 3.1 / XeSS game.", "Armed (GE-Proton).")
-    gitem("8 GB VRAM Guard", bool(cfg["proton.vkd3d_8gb_vram"]), "no_upload_hvv" in penv.get("VKD3D_CONFIG", "") and "DX12" in api, "Active (no_upload_hvv).", f"Game uses {api} (DX12 only)." if "no_upload_hvv" in penv.get("VKD3D_CONFIG", "") else "Restart game.", "Armed (DX12).")
+    if pid and gsup != "default":
+        gs_key = (pid, gsup, int(gs.get("gamescope_sharpness", 5)))
+        if _LAST_GS_APPLIED != gs_key:
+            apply_gamescope_live(gs)
+            _LAST_GS_APPLIED = gs_key
+
+    gm: list[dict[str, str]] = []
+    def gitem(lbl: str, conf: bool, state: str, detail: str, arm_m: str) -> None:
+        if conf:
+            gm.append({"label": lbl, "status": state if pid else "standby", "detail": detail if pid else arm_m})
+
+    gs_active = bool(win_res and dwh and win_res != dwh)
+    gitem(
+        "Gamescope Upscaler",
+        fres != "native" or gsup != "default",
+        "active" if gs_active else "inactive",
+        f"{win_res} → {dwh} ({gsup.upper()})" if gs_active else f"Rendering at native {dwh or 'res'} — pick sub-native Render Res & restart game.",
+        f"Armed ({fres}, {gsup.upper()})",
+    )
+    cas_ok = any("vkbasalt" in l for l in libs)
+    gitem("FidelityFX CAS", gs["cas_sharpen"] > 0, "active" if cas_ok else "inactive", f"Active ({gs['cas_sharpen']}%)" if cas_ok else ("Select GE-Proton & restart game." if not is_ge else "Restart game."), f"Armed ({gs['cas_sharpen']}%)")
+
+    fsr4_env = penv.get("PROTON_FSR4_UPGRADE") == "1"
+    fsr4_dll = any(x in l for l in libs for x in ("amdxcffx", "amd_fidelityfx", "ffx_fsr"))
+    if is_ge and fsr4_env and fsr4_dll:
+        fsr4_st, fsr4_dt = "active", "Active (INT8)."
+    elif is_ge and fsr4_env:
+        fsr4_st, fsr4_dt = "na", "Game has no built-in FSR 3.1 SDK."
+    else:
+        fsr4_st, fsr4_dt = "inactive", "Select GE-Proton & restart game." if not is_ge else "Restart game to apply."
+    gitem("FSR 4 AI (RDNA3)", bool(gs["fsr4_rdna3"]), fsr4_st, fsr4_dt, "Armed (GE-Proton DX12).")
+
+    fsr3_env = penv.get("PROTON_FSR3_UPGRADE") == "1"
+    fsr3_dll = any(x in l for l in libs for x in ("amd_fidelityfx", "ffx_", "libxess"))
+    if is_ge and fsr3_dll:
+        fsr3_st, fsr3_dt = "active", "SDK DLL loaded."
+    elif is_ge and fsr3_env:
+        fsr3_st, fsr3_dt = "na", "Game has no FSR 3.1 / XeSS DLLs."
+    else:
+        fsr3_st, fsr3_dt = "inactive", "Select GE-Proton & restart game." if not is_ge else "Restart game to apply."
+    gitem("FSR 3.1 / XeSS DLLs", bool(gs["upscaler_dll_upgrade"]), fsr3_st, fsr3_dt, "Armed (GE-Proton).")
+
+    hvv_env = "no_upload_hvv" in penv.get("VKD3D_CONFIG", "")
+    if hvv_env and "DX12" in api:
+        vram_st, vram_dt = "active", "Active (no_upload_hvv)."
+    elif hvv_env:
+        vram_st, vram_dt = "na", f"DX12 only (game uses {api})."
+    else:
+        vram_st, vram_dt = "inactive", "Restart game."
+    gitem("8 GB VRAM Guard", bool(cfg["proton.vkd3d_8gb_vram"]), vram_st, vram_dt, "Armed (DX12).")
+
     radv_w = [f for k, f in (("proton.radv_nircache", "nircache"), ("proton.radv_transfer_queue", "transfer_queue")) if cfg[k]]
-    gitem("Mesa RADV Tweaks", bool(radv_w), all(t in penv.get("RADV_PERFTEST", "") for t in radv_w), f"RADV_PERFTEST={penv.get('RADV_PERFTEST', '')}", "Restart game.", f"Armed ({','.join(radv_w)}).")
+    radv_ok = all(t in penv.get("RADV_PERFTEST", "") for t in radv_w)
+    gitem("Mesa RADV Tweaks", bool(radv_w), "active" if radv_ok else "inactive", f"RADV_PERFTEST={penv.get('RADV_PERFTEST', '')}" if radv_ok else "Restart game.", f"Armed ({','.join(radv_w)}).")
+
     if cfg["proton.mesa_anti_lag"] == "force_on":
         byp = bool(pid and penv.get("DISABLE_LAYER_MESA_ANTI_LAG") == "1")
-        gitem("Anti-Lag 2 + Low-Latency", True, not byp and (any("anti_lag" in l for l in libs) or penv.get("DXVK_LATENCY_SLEEP") == "1"), "Active (1-frame queue + sleep).", "Bypassed while FSR 4 is on." if byp else "Restart game.", "Forced ON.")
-    gitem("Kernel 7.2 NTSync", bool(cfg["proton.ntsync"]), ntsync_fd, "Active (/dev/ntsync).", "Restart game.", "Armed.")
-    gitem("Native Wine Wayland", bool(cfg["proton.wayland"]), any("winewayland" in l for l in libs), "Active (winewayland.drv).", "Requires GE-Proton & game restart.", "Armed (GE-Proton).")
+        al_ok = not byp and (any("anti_lag" in l for l in libs) or penv.get("DXVK_LATENCY_SLEEP") == "1")
+        gitem("Anti-Lag 2 + Low-Latency", True, "na" if byp else ("active" if al_ok else "inactive"), "Paused while FSR 4 INT8 is enabled." if byp else ("Active (1-frame queue + sleep)." if al_ok else "Restart game."), "Forced ON.")
+
+    gitem("Kernel 7.2 NTSync", bool(cfg["proton.ntsync"]), "active" if ntsync_fd else "inactive", "Active (/dev/ntsync)." if ntsync_fd else "Restart game.", "Armed.")
+
+    wl_ok = any("winewayland" in l for l in libs)
+    if wl_ok:
+        wl_st, wl_dt = "active", "Active (winewayland.drv)."
+    elif fres != "native" and penv.get("PROTON_ENABLE_WAYLAND") == "1":
+        wl_st, wl_dt = "na", f"Paused while Force Render Res ({fres}) uses XWayland scaling."
+    else:
+        wl_st, wl_dt = "inactive", "Select GE-Proton & restart game." if not is_ge else "Restart game to activate."
+    gitem("Native Wine Wayland", bool(cfg["proton.wayland"]), wl_st, wl_dt, "Armed (GE-Proton, native res).")
 
     return {"running_app_id": aid, "running_app_name": aname, "game_pid": pid, "game_exe": exe, "proton_used": proton, "is_ge_proton_used": is_ge, "graphics_api": api, "display_res": disp_res, "window_res": win_res, "hardware_items": hw, "game_items": gm}
 

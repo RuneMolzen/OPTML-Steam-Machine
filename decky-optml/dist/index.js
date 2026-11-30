@@ -308,8 +308,9 @@ function DiagCard({ item, stockLabel = "OFF" }) {
         active: ["#6ee7b7", "✓ ACTIVE", "rgba(52,211,153,.3)", "rgba(255,255,255,.04)"],
         inactive: ["#fbbf24", "⚠ NOT ACTIVE", "rgba(251,191,36,.4)", "rgba(251,191,36,.09)"],
         standby: ["#93c5fd", "◷ ARMED", "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"],
+        na: ["rgba(148,163,184,.9)", "— N/A", "rgba(255,255,255,.12)", "rgba(255,255,255,.03)"],
         off: ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"],
-    }[item.status];
+    }[item.status] ?? ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"];
     return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { style: { width: "100%", boxSizing: "border-box", background: map[3], border: `1px solid ${map[2]}`, borderRadius: 6, padding: "6px 8px" }, children: [SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 11.3, fontWeight: 600 }, children: [SP_JSX.jsx("span", { children: item.label }), SP_JSX.jsx("span", { style: { color: map[0], fontSize: 10, fontWeight: 700, whiteSpace: "nowrap" }, children: map[1] })] }), SP_JSX.jsx("div", { style: { fontSize: 10.3, lineHeight: 1.35, opacity: item.status === "off" ? 0.6 : 0.88, marginTop: 2 }, children: item.detail })] }) }));
 }
 function OptmlPanel() {
