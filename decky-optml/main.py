@@ -1285,6 +1285,62 @@ class Plugin:
 
 # --- Systemd Lifecycle Hooks (No User CLI) ---
 
+
+def ensure_decky_compat() -> None:
+    """Zero-overhead self-healing check (runs once 45s post-boot): keeps Decky matched to SteamUI (Webpack vs ESModule)."""
+    try:
+        uid, gid, home = _deck_user()
+        deck_user = pwd.getpwuid(uid).pw_name
+        cef_flag = home / ".steam" / "steam" / ".cef-enable-remote-debugging"
+        if cef_flag.parent.is_dir() and not cef_flag.exists():
+            cef_flag.touch()
+            os.chown(cef_flag, uid, gid)
+
+        idx_path = next((p for p in (home / ".local/share/Steam/steamui/index.html", home / ".steam/steam/steamui/index.html") if p.is_file()), None)
+        if not idx_path:
+            return
+        need_v4 = 'type="module"' in idx_path.read_text("utf-8", errors="ignore")
+        loader_bin = home / "homebrew/services/PluginLoader"
+        ver_str = _read(home / "homebrew/services/.loader.version")
+        m = re.match(r"^v(\d+)", ver_str)
+        major = int(m.group(1)) if m else 0
+        if loader_bin.is_file() and os.access(loader_bin, os.X_OK):
+            if (need_v4 and major >= 4) or (not need_v4 and 0 < major < 4):
+                return
+
+        url = (
+            "https://github.com/SteamDeckHomebrew/decky-installer/raw/main/cli/install_prerelease.sh"
+            if need_v4
+            else "https://github.com/SteamDeckHomebrew/decky-installer/raw/main/cli/install_release.sh"
+        )
+        tmp = Path("/tmp/optml-decky-sync.sh")
+        try:
+            dl = subprocess.run(["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "60", url, "-o", str(tmp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if dl.returncode != 0 or not tmp.is_file():
+                return
+            os.chmod(tmp, 0o755)
+            env = {**os.environ, "SUDO_USER": deck_user, "USER": deck_user, "HOME": str(home)}
+            args = [str(tmp), "prerelease"] if need_v4 else [str(tmp)]
+            subprocess.run(args, env=env, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+        plugin_dir = home / "homebrew/plugins/OPTML"
+        if plugin_dir.is_dir():
+            for root_d, dirs, files in os.walk(plugin_dir):
+                os.chown(root_d, 0, 0)
+                for fn in files:
+                    os.chown(os.path.join(root_d, fn), 0, 0)
+            os.chmod(plugin_dir, 0o755)
+            if (plugin_dir / "dist").is_dir():
+                os.chmod(plugin_dir / "dist", 0o755)
+            if (plugin_dir / "main.py").is_file():
+                os.chmod(plugin_dir / "main.py", 0o755)
+        _run_q(["systemctl", "restart", "plugin_loader.service"])
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     act = sys.argv[1] if len(sys.argv) > 1 else ""
     if act == "boot":
@@ -1293,6 +1349,7 @@ if __name__ == "__main__":
         boot_or_resume_apply(False)
     elif act == "mark-stable":
         _write_unclean(0)
+        ensure_decky_compat()
     elif act == "factory-reset-guard":
         factory_reset_guard()
     elif act == "init":

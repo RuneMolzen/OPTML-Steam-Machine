@@ -61,18 +61,48 @@ else
   SRC_ROOT="$(find "${CLEANUP_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 fi
 
-echo "[2/4] Ensuring Decky Loader..."
+echo "[2/4] Ensuring Decky Loader (auto-matching SteamUI format)..."
 mkdir -p "${DECK_HOME}/.steam/steam" 2>/dev/null || true
 $SUDO chown "${DECK_USER}:${DECK_USER}" "${DECK_HOME}/.steam" "${DECK_HOME}/.steam/steam" 2>/dev/null || true
 $SUDO -u "${DECK_USER}" touch "${DECK_HOME}/.steam/steam/.cef-enable-remote-debugging" 2>/dev/null || true
+
+STEAMUI_INDEX=""
+for cand in "${DECK_HOME}/.local/share/Steam/steamui/index.html" "${DECK_HOME}/.steam/steam/steamui/index.html"; do
+  [ -f "${cand}" ] && STEAMUI_INDEX="${cand}" && break
+done
+NEED_DECKY_V4=0
+if [ -n "${STEAMUI_INDEX}" ] && grep -q 'type="module"' "${STEAMUI_INDEX}" 2>/dev/null; then
+  NEED_DECKY_V4=1
+fi
+
+DECKY_VER="$(cat "${DECK_HOME}/homebrew/services/.loader.version" 2>/dev/null || true)"
+DECKY_MAJOR="$(printf '%s' "${DECKY_VER}" | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')"
+INSTALL_DECKY=0
 if [ ! -x "${DECK_HOME}/homebrew/services/PluginLoader" ]; then
+  INSTALL_DECKY=1
+elif [ "${NEED_DECKY_V4}" -eq 1 ] && [ "${DECKY_MAJOR:-0}" -lt 4 ]; then
+  echo "  -> Detected ESModule SteamUI with Decky ${DECKY_VER:-unknown}; upgrading to Decky v4+..."
+  INSTALL_DECKY=1
+elif [ "${NEED_DECKY_V4}" -eq 0 ] && [ "${DECKY_MAJOR:-0}" -ge 4 ]; then
+  echo "  -> Detected legacy SteamUI with Decky ${DECKY_VER:-unknown}; switching to Decky stable..."
+  INSTALL_DECKY=1
+fi
+
+if [ "${INSTALL_DECKY}" -eq 1 ]; then
+  if [ "${NEED_DECKY_V4}" -eq 1 ]; then
+    DECKY_URL="https://github.com/SteamDeckHomebrew/decky-installer/raw/main/cli/install_prerelease.sh"
+    DECKY_ARG="prerelease"
+  else
+    DECKY_URL="https://github.com/SteamDeckHomebrew/decky-installer/raw/main/cli/install_release.sh"
+    DECKY_ARG=""
+  fi
   TMP_DECKY="$(mktemp /tmp/decky-XXXXXX.sh)"
-  curl -fsSL https://github.com/SteamDeckHomebrew/decky-installer/raw/main/cli/install_release.sh -o "${TMP_DECKY}"
+  curl -fsSL "${DECKY_URL}" -o "${TMP_DECKY}"
   chmod +x "${TMP_DECKY}"
   if [ "$(id -u)" -eq 0 ]; then
-    su - "${DECK_USER}" -c "USER=${DECK_USER} HOME=${DECK_HOME} ${TMP_DECKY}"
+    SUDO_USER="${DECK_USER}" USER="${DECK_USER}" HOME="${DECK_HOME}" "${TMP_DECKY}" ${DECKY_ARG}
   else
-    USER="${DECK_USER}" HOME="${DECK_HOME}" "${TMP_DECKY}"
+    USER="${DECK_USER}" HOME="${DECK_HOME}" "${TMP_DECKY}" ${DECKY_ARG}
   fi
   rm -f "${TMP_DECKY}"
 fi
