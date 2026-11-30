@@ -52,6 +52,9 @@ interface FullState {
     graphics_api?: string;
     display_res?: string;
     window_res?: string;
+    gamescope_filter?: string;
+    gamescope_sharpness?: number | null;
+    gamescope_fsr_feedback?: number | null;
     hardware_items: DiagItem[];
     game_items: DiagItem[];
   };
@@ -84,7 +87,7 @@ const rebootRpc = callable<[], { ok: boolean; error?: string }>("reboot_system")
 const OPTS: Record<string, Opt[]> = {
   res: [
     ["native", "Native (Off)", "Full display resolution."],
-    ["2560x1440", "2560×1440 (1440p)", "Sub-native render for 4K/UW monitors (restart game)."],
+    ["2560x1440", "2560×1440 (1440p)", "Sub-native 1440p render for 4K displays (live + saved)."],
     ["2560x1080", "2560×1080 (21:9 UW)", "~45% fewer pixels on 3440×1440 ultrawides."],
     ["1920x1080", "1920×1080 (1080p)", "High-FPS upscale; pair with FSR 1 or SGSR."],
     ["1600x900", "1600×900 (900p)", "Performance upscale for heavy AAA games."],
@@ -216,6 +219,7 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
   const [open, setOpen] = useState(false);
   const trigRef = useRef<HTMLDivElement | null>(null);
   const actRef = useRef<HTMLDivElement | null>(null);
+  const lastActRef = useRef(0);
   const cur = opts.find((o) => o[0] === value);
 
   useEffect(() => { if (disabled && open) setOpen(false); }, [disabled, open]);
@@ -224,6 +228,13 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
   }, [open]);
 
   const close = () => restoreFocusWithScroll(trigRef.current, () => setOpen(false));
+  const toggleOpen = () => {
+    if (disabled) return;
+    const now = Date.now();
+    if (now - lastActRef.current < 120) return;
+    lastActRef.current = now;
+    if (open) close(); else setOpen(true);
+  };
   const sub = disabled && disabledReason ? <span style={{ color: "#fbbf24" }}>{disabledReason}</span> : cur ? (desc ? `${desc} — ${cur[2]}` : cur[2]) : desc;
 
   return (
@@ -237,8 +248,8 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
           highlightOnFocus={!disabled}
           childrenLayout="below"
           bottomSeparator={open && !disabled ? "none" : "standard"}
-          onActivate={() => !disabled && (open ? close() : setOpen(true))}
-          onClick={() => !disabled && (open ? close() : setOpen(true))}
+          onActivate={toggleOpen}
+          onClick={toggleOpen}
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: open ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.09)", borderRadius: 4, padding: "6px 10px", fontSize: 12, fontWeight: 500 }}>
             <span>{cur ? cur[1] : "Select..."}</span>
@@ -275,7 +286,13 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
 function Accordion({ title, count = 0, defaultOpen = true, children }: { title: string; count?: number; defaultOpen?: boolean; children: any }) {
   const [open, setOpen] = useState(defaultOpen);
   const ref = useRef<HTMLDivElement | null>(null);
-  const toggle = () => restoreFocusWithScroll(ref.current, () => setOpen((p) => !p));
+  const lastActRef = useRef(0);
+  const toggle = () => {
+    const now = Date.now();
+    if (now - lastActRef.current < 120) return;
+    lastActRef.current = now;
+    restoreFocusWithScroll(ref.current, () => setOpen((p) => !p));
+  };
   return (
     <div style={{ marginTop: 6 }}>
       <Field
@@ -383,18 +400,26 @@ function OptmlPanel() {
   const [delId, setDelId] = useState<string | null>(null);
 
   const presetsRef = useRef<HTMLDivElement | null>(null);
+  const presetsActRef = useRef(0);
+  const tabActRef = useRef(0);
   const busyRef = useRef(false);
   const prevGeRef = useRef("idle");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<ConfigMap>({});
+  const upTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const upPendingRef = useRef<{ scope: string; title: string; updates: ConfigMap } | null>(null);
+  const upSeqRef = useRef(0);
 
-  const sync = (res: RpcRes, resetDraft = false) => {
+  const sync = (res: RpcRes, resetDraft = false, expectedUpSeq?: number) => {
     if (!res.ok || !res.state) {
       if (res.error) toaster.toast({ title: "OPTML Error", body: res.error });
       return;
     }
     setData(res.state);
-    if (res.state.proton_runtime?.game_upscalers) setUpscalers({ ...res.state.proton_runtime.game_upscalers });
+    const upStale = expectedUpSeq !== undefined ? expectedUpSeq !== upSeqRef.current : Boolean(upPendingRef.current);
+    if (!upStale && res.state.proton_runtime?.game_upscalers) {
+      setUpscalers({ ...res.state.proton_runtime.game_upscalers });
+    }
     if (resetDraft) {
       setDraft({ ...res.state.active_config });
       pendingRef.current = { ...res.state.active_config };
@@ -409,7 +434,12 @@ function OptmlPanel() {
     refresh(true);
     const onVis = () => { if (live && !document.hidden) refresh(false); };
     document.addEventListener("visibilitychange", onVis);
-    return () => { live = false; document.removeEventListener("visibilitychange", onVis); if (timerRef.current) clearTimeout(timerRef.current); };
+    return () => {
+      live = false;
+      document.removeEventListener("visibilitychange", onVis);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      if (upTimerRef.current) clearTimeout(upTimerRef.current);
+    };
   }, []);
 
   const ge = data?.ge_install ?? { status: "idle", pct: 0, detail: "", tag: "" };
@@ -492,17 +522,39 @@ function OptmlPanel() {
     }
   };
 
-  const setUpscaler = async (key: string, val: any) => {
-    const next = { ...curUp, [key]: val };
+  const flushUpscaler = async (seq: number) => {
+    const job = upPendingRef.current;
+    if (!job) return;
+    upPendingRef.current = null;
+    sync(await updateGameUpscalerRpc(job.scope, job.updates, job.title), false, seq);
+  };
+
+  const setUpscaler = (key: string, val: any, debounceMs = 0) => {
     const upd: ConfigMap = { [key]: val };
     if (key === "force_render_res" && val !== "native" && (!curUp.gamescope_upscaler || curUp.gamescope_upscaler === "default")) {
-      next.gamescope_upscaler = upd.gamescope_upscaler = "fsr";
+      upd.gamescope_upscaler = "fsr";
     }
-    if (key === "force_render_res" && appId && setSteamResOverride(appId, String(val))) {
-      toaster.toast({ title: val === "native" ? "Native Res Restored" : `Render Res: ${val}`, body: "Restart game once to apply." });
+    if (key === "force_render_res" && appId) {
+      setSteamResOverride(appId, String(val));
+      toaster.toast({
+        title: val === "native" ? "Live Render Res: Native" : `Live Render Res: ${val}`,
+        body: "Applied live via Gamescope (restart game if swapchain stays locked).",
+      });
     }
-    setUpscalers((p) => ({ ...p, [scopeKey]: next }));
-    sync(await updateGameUpscalerRpc(scopeKey, upd, appId ? gameTitle : "Global Default"), false);
+    setUpscalers((p) => {
+      const base = p[scopeKey] ?? (scopeKey === "_default" ? upBase : { ...upBase, ...(p["_default"] ?? {}) });
+      return { ...p, [scopeKey]: { ...base, ...upd } };
+    });
+    const title = appId ? gameTitle : "Global Default";
+    const seq = ++upSeqRef.current;
+    const prev = upPendingRef.current && upPendingRef.current.scope === scopeKey ? upPendingRef.current.updates : {};
+    upPendingRef.current = { scope: scopeKey, title, updates: { ...prev, ...upd } };
+    if (upTimerRef.current) clearTimeout(upTimerRef.current);
+    if (debounceMs > 0) {
+      upTimerRef.current = setTimeout(() => { flushUpscaler(seq); }, debounceMs);
+    } else {
+      flushUpscaler(seq);
+    }
   };
 
   const onResetAll = (scrubGrub: boolean) => {
@@ -543,18 +595,27 @@ function OptmlPanel() {
               ["proton", upMods + vkMods + syncMods ? `Proton • ${upMods + vkMods + syncMods}` : "Proton"],
               ["status", warnCount ? `Status ⚠ ${warnCount}` : "Status"],
             ] as const
-          ).map(([id, lbl]) => (
-            <Focusable
-              key={id}
-              tabIndex={0}
-              focusClassName="focused"
-              className={`optml-tab${tab === id ? " active" : ""}`}
-              onActivate={() => { setTab(id); if (id === "status") refresh(false); }}
-              onClick={() => { setTab(id); if (id === "status") refresh(false); }}
-            >
-              {lbl}
-            </Focusable>
-          ))}
+          ).map(([id, lbl]) => {
+            const pickTab = () => {
+              const now = Date.now();
+              if (now - tabActRef.current < 120) return;
+              tabActRef.current = now;
+              setTab(id);
+              if (id === "status") refresh(false);
+            };
+            return (
+              <Focusable
+                key={id}
+                tabIndex={0}
+                focusClassName="focused"
+                className={`optml-tab${tab === id ? " active" : ""}`}
+                onActivate={pickTab}
+                onClick={pickTab}
+              >
+                {lbl}
+              </Focusable>
+            );
+          })}
         </Focusable>
       </div>
 
@@ -587,8 +648,8 @@ function OptmlPanel() {
                   highlightOnFocus
                   childrenLayout="below"
                   bottomSeparator={presetsOpen ? "none" : "standard"}
-                  onActivate={() => (presetsOpen ? closePresets() : setPresetsOpen(true))}
-                  onClick={() => (presetsOpen ? closePresets() : setPresetsOpen(true))}
+                  onActivate={() => { const n = Date.now(); if (n - presetsActRef.current < 120) return; presetsActRef.current = n; presetsOpen ? closePresets() : setPresetsOpen(true); }}
+                  onClick={() => { const n = Date.now(); if (n - presetsActRef.current < 120) return; presetsActRef.current = n; presetsOpen ? closePresets() : setPresetsOpen(true); }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", background: presetsOpen ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.09)", borderRadius: 4, padding: "6px 10px", fontSize: 12, fontWeight: 500 }}>
                     <span>{matchedPreset ? `● ${matchedPreset.name} (${presets.length})` : presets.length ? `${presets.length} saved` : "None saved"}</span>
@@ -780,12 +841,12 @@ function OptmlPanel() {
                 <div style={{ opacity: 0.82, marginTop: 2 }}>{appId ? (hasOverride ? "Saved specifically for this game." : "Using Global Default — toggle any option to override for this game.") : "Inherited by all games without a per-game override."}</div>
               </div>
             </PanelSectionRow>
-            <SelectRow label="Force Render Resolution" desc="Sub-native render for games without FSR/DLSS" opts={OPTS.res} value={curUp.force_render_res ?? "native"} onSelect={(v) => setUpscaler("force_render_res", v)} />
-            <SelectRow label="Spatial Upscaler (Gamescope)" desc="Applies live whenever rendering sub-native" opts={OPTS.gsFilter} value={curUp.gamescope_upscaler ?? "default"} onSelect={(v) => setUpscaler("gamescope_upscaler", v)} />
+            <SelectRow label="Force Render Resolution" desc="Live via Gamescope + saved for next launch" opts={OPTS.res} value={curUp.force_render_res ?? "native"} onSelect={(v) => setUpscaler("force_render_res", v)} />
+            <SelectRow label="Spatial Upscaler (Gamescope)" desc="Live on-the-fly upscaler when sub-native" opts={OPTS.gsFilter} value={curUp.gamescope_upscaler ?? "default"} onSelect={(v) => setUpscaler("gamescope_upscaler", v)} />
             {["fsr", "nis", "sgsr"].includes(String(curUp.gamescope_upscaler)) && (
-              <SliderRow label="↳ Spatial Sharpness" desc="0 = sharpest, 5 = default, 20 = softest." value={Number(curUp.gamescope_sharpness ?? 5)} min={0} max={20} step={1} reset={5} onChange={(v) => setUpscaler("gamescope_sharpness", v)} />
+              <SliderRow label="↳ Spatial Sharpness" desc="Live · 0 = sharpest, 5 = default, 20 = softest." value={Number(curUp.gamescope_sharpness ?? 5)} min={0} max={20} step={1} reset={5} onChange={(v) => setUpscaler("gamescope_sharpness", v, 120)} />
             )}
-            <SliderRow label="FidelityFX CAS Sharpen" desc={hasGe ? "Vulkan CAS via vkBasalt (Home key toggles in-game)." : `🔒 ${geLockMsg}`} disabled={!hasGe} value={Number(curUp.cas_sharpen ?? 0)} min={0} max={100} step={10} suffix="%" reset={0} onChange={(v) => setUpscaler("cas_sharpen", v)} />
+            <SliderRow label="FidelityFX CAS Sharpen" desc={hasGe ? "Next launch · Vulkan CAS via vkBasalt (Home toggles)." : `🔒 ${geLockMsg}`} disabled={!hasGe} value={Number(curUp.cas_sharpen ?? 0)} min={0} max={100} step={10} suffix="%" reset={0} onChange={(v) => setUpscaler("cas_sharpen", v, 140)} />
             <ToggleRow label="FSR 4 AI Upgrade (RDNA3)" desc={hasGe ? "Upgrades DX12 FSR 3.1 games to AI FSR 4 INT8." : geLockMsg} disabled={!hasGe} checked={Boolean(curUp.fsr4_rdna3)} onChange={(v) => setUpscaler("fsr4_rdna3", v)} />
             {hasGe && Boolean(curUp.fsr4_rdna3) && <ToggleRow label="↳ FSR 4 Watermark" desc="Top-left confirmation HUD." checked={Boolean(curUp.fsr4_hud)} onChange={(v) => setUpscaler("fsr4_hud", v)} />}
             <ToggleRow label="Upgrade FSR 3.1 & XeSS DLLs" desc={hasGe ? "Swaps bundled upscaler DLLs to newest SDK." : geLockMsg} disabled={!hasGe} checked={Boolean(curUp.upscaler_dll_upgrade)} onChange={(v) => setUpscaler("upscaler_dll_upgrade", v)} />
@@ -839,8 +900,13 @@ function OptmlPanel() {
                 {diag.game_pid ? (
                   <>
                     <b style={{ color: "#6ee7b7" }}>● {gameTitle} ({diag.game_exe || `PID ${diag.game_pid}`})</b>
-                    <div>Proton: {diag.proton_used || "Default"} {diag.is_ge_proton_used ? "(GE/Custom ✓)" : "(Stock)"}</div>
-                    <div>API: {diag.graphics_api}{diag.window_res || diag.display_res ? ` · ${diag.window_res || "?"} → ${diag.display_res || "Auto"}` : ""}</div>
+                    <div>Proton: {diag.proton_used || "Default"} {diag.is_ge_proton_used ? "(GE/Custom ✓)" : "(Stock)"} · {diag.graphics_api}</div>
+                    {(diag.window_res || diag.display_res) && (
+                      <div>
+                        Real Res: <b>{diag.window_res || "?"}</b> → <b>{diag.display_res || "?"}</b>
+                        {diag.gamescope_filter ? ` · ${diag.gamescope_filter}${diag.gamescope_sharpness !== null && diag.gamescope_sharpness !== undefined && ["FSR", "NIS", "SGSR"].includes(diag.gamescope_filter) ? ` (Sharp ${diag.gamescope_sharpness})` : ""}` : ""}
+                      </div>
+                    )}
                   </>
                 ) : (
                   <div><b>○ No Game Running</b> — launch a game to verify active Proton & Upscaler hooks.</div>

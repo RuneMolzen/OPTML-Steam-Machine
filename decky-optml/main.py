@@ -387,20 +387,76 @@ def detect_running_app() -> tuple[str | None, str]:
     return None, ""
 
 
-def apply_gamescope_live(gs_cfg: dict[str, Any] | None = None) -> None:
+GS_FILTER_IDS = {"default": 0, "linear": 0, "nearest": 1, "fsr": 2, "nis": 3, "pixel": 4, "sgsr": 5}
+GS_FILTER_NAMES = {0: "LINEAR", 1: "NEAREST", 2: "FSR", 3: "NIS", 4: "PIXEL", 5: "SGSR"}
+PROTON_HOOK_KEYS = frozenset({"fsr4_rdna3", "fsr4_hud", "upscaler_dll_upgrade", "dlss_nvapi", "cas_sharpen", "force_render_res"})
+
+
+def _deck_env(extra: dict[str, str] | None = None) -> list[str]:
+    uid, _, _ = _deck_user()
+    cmd = ["sudo", "-n", "-u", "deck", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
+    for k, v in (extra or {}).items():
+        cmd.append(f"{k}={v}")
+    return cmd
+
+
+def _read_gamescope_state() -> dict[str, Any]:
+    """Read real Gamescope compositor state directly from DISPLAY=:0 X11 atoms."""
+    out: dict[str, Any] = {"filter_id": None, "filter_name": "", "sharpness": None, "fsr_feedback": None, "refresh_hz": None}
+    if not Path("/usr/bin/xprop").is_file():
+        return out
+    try:
+        res = subprocess.run(
+            [*_deck_env({"DISPLAY": ":0"}), "/usr/bin/xprop", "-root", "GAMESCOPE_NEW_SCALING_FILTER", "GAMESCOPE_FSR_SHARPNESS", "GAMESCOPE_FSR_FEEDBACK", "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK"],
+            capture_output=True, text=True, timeout=1.0,
+        ).stdout
+        for ln in res.splitlines():
+            if m := re.match(r"^(GAMESCOPE_\w+)\(CARDINAL\)\s*=\s*(\d+)", ln.strip()):
+                k, v = m.group(1), int(m.group(2))
+                if k == "GAMESCOPE_NEW_SCALING_FILTER":
+                    out["filter_id"], out["filter_name"] = v, GS_FILTER_NAMES.get(v, f"ID:{v}")
+                elif k == "GAMESCOPE_FSR_SHARPNESS":
+                    out["sharpness"] = v
+                elif k == "GAMESCOPE_FSR_FEEDBACK":
+                    out["fsr_feedback"] = v
+                elif k == "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK":
+                    out["refresh_hz"] = v
+    except Exception:
+        pass
+    return out
+
+
+def apply_gamescope_live(gs_cfg: dict[str, Any] | None = None, apply_res: bool = False) -> None:
     uid, _, _ = _deck_user()
     rt = f"/run/user/{uid}"
-    if not Path(f"{rt}/gamescope-0").exists() or not Path("/usr/bin/gamescopectl").is_file():
+    has_wl = Path(f"{rt}/gamescope-0").exists()
+    has_xprop = Path("/usr/bin/xprop").is_file()
+    if not has_wl and not has_xprop:
         return
     if gs_cfg is None:
         aid, _ = detect_running_app()
         saved = load_game_upscalers()
         gs_cfg = ((saved.get(aid) if (aid and aid in saved) else saved.get("_default")) or {}).get("settings") or {}
-    flt = str(gs_cfg.get("gamescope_upscaler") or "default")
-    pfx = ["sudo", "-n", "-u", "deck", "env", f"XDG_RUNTIME_DIR={rt}", "WAYLAND_DISPLAY=gamescope-0", "/usr/bin/gamescopectl"]
-    _run_q([*pfx, "scaling_filter", "linear" if flt == "default" else flt])
-    if flt in ("fsr", "nis", "sgsr"):
-        _run_q([*pfx, "scaling_sharpness", str(max(0, min(20, int(gs_cfg.get("gamescope_sharpness", 5)))))])
+    flt = str(gs_cfg.get("gamescope_upscaler") or "default").lower()
+    sharp = max(0, min(20, int(gs_cfg.get("gamescope_sharpness", 5))))
+    fid = GS_FILTER_IDS.get(flt, 0)
+
+    if has_xprop:
+        xp = [*_deck_env({"DISPLAY": ":0"}), "/usr/bin/xprop", "-root"]
+        _run_q([*xp, "-f", "GAMESCOPE_NEW_SCALING_FILTER", "32c", "-set", "GAMESCOPE_NEW_SCALING_FILTER", str(fid)])
+        if flt in ("fsr", "nis", "sgsr"):
+            _run_q([*xp, "-f", "GAMESCOPE_FSR_SHARPNESS", "32c", "-set", "GAMESCOPE_FSR_SHARPNESS", str(sharp)])
+        if apply_res:
+            fres = str(gs_cfg.get("force_render_res") or "native")
+            target = (_xrandr_current(":0") or _drm_active_mode()) if fres == "native" else fres
+            if m := re.fullmatch(r"(\d{3,5})x(\d{3,5})", target):
+                _run_q([*xp, "-f", "GAMESCOPE_XWAYLAND_MODE_CONTROL", "32c", "-set", "GAMESCOPE_XWAYLAND_MODE_CONTROL", f"1, {m.group(1)}, {m.group(2)}, 1"])
+
+    if has_wl and Path("/usr/bin/gamescopectl").is_file():
+        pfx = [*_deck_env({"WAYLAND_DISPLAY": "gamescope-0"}), "/usr/bin/gamescopectl"]
+        _run_q([*pfx, "scaling_filter", "linear" if flt == "default" else flt])
+        if flt in ("fsr", "nis", "sgsr"):
+            _run_q([*pfx, "scaling_sharpness", str(sharp)])
 
 
 def set_game_upscaler(app_id: str, updates: dict[str, Any], game_name: str = "") -> None:
@@ -408,6 +464,7 @@ def set_game_upscaler(app_id: str, updates: dict[str, Any], game_name: str = "")
     if not aid or aid == "0":
         raise ValueError("Valid AppID or '_default' required")
     games = load_game_upscalers()
+    had_any = bool(games)
     base = dict(games.get("_default", {}).get("settings") or stock_upscaler())
     merged = dict(games[aid]["settings"]) if aid in games else (stock_upscaler() if aid == "_default" else base)
     for k, v in updates.items():
@@ -419,10 +476,11 @@ def set_game_upscaler(app_id: str, updates: dict[str, Any], game_name: str = "")
     else:
         games[aid] = {"name": ("Global Default" if aid == "_default" else (game_name or games.get(aid, {}).get("name") or "")).strip()[:80], "settings": norm}
     save_game_upscalers(games)
-    apply_proton_settings(load_config())
+    if (not had_any and bool(games)) or (had_any and not games) or any(k in PROTON_HOOK_KEYS for k in updates):
+        apply_proton_settings(load_config())
     run_id, _ = detect_running_app()
     if aid == run_id or (aid == "_default" and (not run_id or run_id not in games)):
-        apply_gamescope_live(norm)
+        apply_gamescope_live(norm, apply_res=("force_render_res" in updates))
 
 
 def reset_game_upscaler(app_id: str) -> None:
@@ -430,7 +488,7 @@ def reset_game_upscaler(app_id: str) -> None:
     if games.pop(str(app_id).strip(), None) is not None:
         save_game_upscalers(games)
         apply_proton_settings(load_config())
-        apply_gamescope_live()
+        apply_gamescope_live(apply_res=True)
 
 
 def _proton_dirs() -> list[Path]:
@@ -724,6 +782,31 @@ def _hybrid_cpus() -> tuple[set[int], set[int], set[int]]:
     return all_c, all_c - z4c, z4c
 
 
+def _read_gpu_od(gdev: Path) -> dict[str, int | None]:
+    txt = _read(gdev / "pp_od_clk_voltage")
+    out: dict[str, int | None] = {"sclk_min": None, "sclk_max": None, "mclk_max": None, "vddgfx_offset_mv": None}
+    sec = ""
+    for ln in txt.splitlines():
+        s = ln.strip()
+        if s.endswith(":"):
+            sec = s[:-1]
+            continue
+        if sec == "OD_SCLK" and (m := re.match(r"^(0|1):\s*(\d+)\s*M[hH]z", s)):
+            out["sclk_min" if m.group(1) == "0" else "sclk_max"] = int(m.group(2))
+        elif sec == "OD_MCLK" and (m := re.match(r"^1:\s*(\d+)\s*M[hH]z", s)):
+            out["mclk_max"] = int(m.group(1))
+        elif sec == "OD_VDDGFX_OFFSET" and (m := re.match(r"^(-?\d+)\s*mV", s, re.I)):
+            out["vddgfx_offset_mv"] = int(m.group(1))
+    return out
+
+
+def _read_gpu_profile(gdev: Path) -> str:
+    txt = _read(gdev / "pp_power_profile_mode")
+    if m := re.search(r"\b\d+\s+([A-Z0-9_]+)\*", txt):
+        return m.group(1)
+    return ""
+
+
 def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]:
     warnings, cfg, gdev = [], normalize_config(cfg), _gpu_dev()
     ghw = Path(ghw_l[0]) if (ghw_l := glob.glob(str(gdev / "hwmon/hwmon*"))) else None
@@ -731,24 +814,45 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
     od_file = gdev / "pp_od_clk_voltage"
     stock_od = cfg["gpu.vddgfx_offset_mv"] == 0 and cfg["gpu.sclk_min_mhz"] == 255 and cfg["gpu.sclk_max_mhz"] == 2450 and cfg["gpu.mclk_max_mhz"] == 1125
     if od_file.exists():
-        try:
-            if force_od_reset or stock_od:
-                _write(od_file, "r"); _write(od_file, "c")
-            if not stock_od:
-                _write(od_file, "r")
-                for cmd in (f"s 0 {cfg['gpu.sclk_min_mhz']}", f"s 1 {cfg['gpu.sclk_max_mhz']}", f"m 1 {cfg['gpu.mclk_max_mhz']}", f"vo {cfg['gpu.vddgfx_offset_mv']}", "c"):
-                    _write(od_file, cmd)
-        except OSError as exc:
-            warnings.append(f"GPU OverDrive: {exc}")
+        cur_od = _read_gpu_od(gdev)
+        od_matches = (
+            cur_od["sclk_min"] == cfg["gpu.sclk_min_mhz"]
+            and cur_od["sclk_max"] == cfg["gpu.sclk_max_mhz"]
+            and cur_od["mclk_max"] == cfg["gpu.mclk_max_mhz"]
+            and cur_od["vddgfx_offset_mv"] == cfg["gpu.vddgfx_offset_mv"]
+        )
+        if force_od_reset or not od_matches:
+            try:
+                if force_od_reset or stock_od:
+                    _write(od_file, "r"); _write(od_file, "c")
+                if not stock_od:
+                    _write(od_file, "r")
+                    for cmd in (f"s 0 {cfg['gpu.sclk_min_mhz']}", f"s 1 {cfg['gpu.sclk_max_mhz']}", f"m 1 {cfg['gpu.mclk_max_mhz']}", f"vo {cfg['gpu.vddgfx_offset_mv']}", "c"):
+                        _write(od_file, cmd)
+            except OSError as exc:
+                warnings.append(f"GPU OverDrive: {exc}")
     elif not stock_od:
         warnings.append("GPU OverDrive locked (enable in Bootloader & reboot).")
 
-    for p, val in ((ghw / "power1_cap" if ghw else None, str(cfg["gpu.power_cap_w"] * 1_000_000)), (gdev / "pp_power_profile_mode", str(GPU_PROFILES[cfg["gpu.power_profile"]])), (gdev / "power_dpm_force_performance_level", cfg["gpu.dpm_level"])):
-        if p and p.exists():
-            try:
-                _write(p, val)
-            except OSError as exc:
-                warnings.append(f"{p.name}: {exc}")
+    pcap_p = ghw / "power1_cap" if ghw else None
+    if pcap_p and pcap_p.exists() and _read(pcap_p) != str(cfg["gpu.power_cap_w"] * 1_000_000):
+        try:
+            _write(pcap_p, str(cfg["gpu.power_cap_w"] * 1_000_000))
+        except OSError as exc:
+            warnings.append(f"power1_cap: {exc}")
+    prof_p = gdev / "pp_power_profile_mode"
+    want_prof_id = GPU_PROFILES[cfg["gpu.power_profile"]]
+    if prof_p.exists() and not re.search(rf"\b{want_prof_id}\s+[A-Z0-9_]+\*", _read(prof_p)):
+        try:
+            _write(prof_p, str(want_prof_id))
+        except OSError as exc:
+            warnings.append(f"pp_power_profile_mode: {exc}")
+    dpm_p = gdev / "power_dpm_force_performance_level"
+    if dpm_p.exists() and _read(dpm_p) != cfg["gpu.dpm_level"]:
+        try:
+            _write(dpm_p, cfg["gpu.dpm_level"])
+        except OSError as exc:
+            warnings.append(f"power_dpm_force_performance_level: {exc}")
 
     stapm_t = 275 if cfg["cpu.stapm_time_s"] == "auto" else int(cfg["cpu.stapm_time_s"])
     slow_t = 5 if cfg["cpu.slow_time_s"] == "auto" else int(cfg["cpu.slow_time_s"])
@@ -1129,17 +1233,28 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
             api = "DX12 (VKD3D)" if any("d3d12" in l or "vkd3d" in l for l in libs) else "DX11/9 (DXVK)" if any("d3d11" in l or "dxvk" in l for l in libs) else "Vulkan"
 
     is_ge = any(t in proton.lower() for t in ("ge-proton", "cachyos", "proton-em", "tkg"))
-    disp_res = (
-        (m_mc.group(1) if (m_mc := re.search(r":(\d+x\d+@\d+)", _read(Path("/home/deck/.config/gamescope/modes.cfg")))) else "")
-        or _xrandr_current(":0")
+    wl_ok = any("winewayland" in l for l in libs)
+    gs = normalize_upscaler(((saved.get(aid) if (aid and aid in saved) else saved.get("_default")) or {}).get("settings"))
+    fres, gsup = gs["force_render_res"], gs["gamescope_upscaler"]
+    if pid and gsup != "default":
+        gs_key = (pid, gsup, int(gs.get("gamescope_sharpness", 5)))
+        if _LAST_GS_APPLIED != gs_key:
+            apply_gamescope_live(gs)
+            _LAST_GS_APPLIED = gs_key
+
+    gs_live = _read_gamescope_state()
+    base_disp = (
+        _xrandr_current(":0")
         or _drm_active_mode()
+        or (m_mc.group(1) if (m_mc := re.search(r":(\d+x\d+)", _read(Path("/home/deck/.config/gamescope/modes.cfg")))) else "")
     )
+    disp_res = f"{base_disp}@{gs_live['refresh_hz']}" if (base_disp and gs_live.get("refresh_hz")) else base_disp
     win_res = ""
-    if aid and Path("/usr/bin/xwininfo").is_file():
+    if aid and not wl_ok and Path("/usr/bin/xwininfo").is_file():
         best_area = 0
         for d in (":1", ":0"):
             try:
-                xw = subprocess.run(["sudo", "-n", "-u", "deck", "env", f"DISPLAY={d}", "/usr/bin/xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=1.0).stdout
+                xw = subprocess.run([*_deck_env({"DISPLAY": d}), "/usr/bin/xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=1.0).stdout
                 for ln in xw.splitlines():
                     if f"steam_app_{aid}" in ln and (m_w := re.search(r"\b(\d{3,5})x(\d{3,5})\+\d+\+\d+", ln)):
                         w, h = int(m_w.group(1)), int(m_w.group(2))
@@ -1149,21 +1264,36 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
                     break
             except Exception:
                 pass
-    if aid and not win_res:
+    if aid and not wl_ok and not win_res:
         win_res = _xrandr_current(":1")
+    if aid and wl_ok and base_disp:
+        win_res = base_disp
 
     hw: list[dict[str, str]] = []
     uv, sclk, mclk = cfg["gpu.vddgfx_offset_mv"], cfg["gpu.sclk_max_mhz"], cfg["gpu.mclk_max_mhz"]
     if uv != 0 or sclk != 2450 or mclk != 1125:
-        hw.append({"label": "GPU OverDrive", "status": "active" if (gpu_base["od_active"] and "OD_SCLK" in _read(gdev / "pp_od_clk_voltage")) else "inactive", "detail": f"{uv} mV · {sclk} MHz GPU · {mclk} MHz VRAM" if gpu_base["od_active"] else "Enable OverDrive Unlock in Bootloader & reboot."})
+        real_od = _read_gpu_od(gdev) if gpu_base["od_active"] else {}
+        od_ok = bool(gpu_base["od_active"] and real_od.get("sclk_max") == sclk and real_od.get("mclk_max") == mclk and real_od.get("vddgfx_offset_mv") == uv)
+        od_detail = (
+            f"{real_od.get('vddgfx_offset_mv', uv)} mV · {real_od.get('sclk_max', sclk)} MHz GPU · {real_od.get('mclk_max', mclk)} MHz VRAM"
+            if gpu_base["od_active"]
+            else "Enable OverDrive Unlock in Bootloader & reboot."
+        )
+        hw.append({"label": "GPU OverDrive", "status": "active" if od_ok else "inactive", "detail": od_detail})
     if cfg["gpu.power_cap_w"] != 110 or cfg["gpu.power_profile"] != "default":
-        hw.append({"label": "GPU Power & Profile", "status": "active", "detail": f"{cfg['gpu.power_cap_w']} W TGP · {cfg['gpu.power_profile']}"})
+        ghw = Path(ghw_l[0]) if (ghw_l := glob.glob(str(gdev / "hwmon/hwmon*"))) else None
+        raw_cap = _read(ghw / "power1_cap") if ghw else ""
+        real_w = int(raw_cap) // 1_000_000 if raw_cap.isdigit() else cfg["gpu.power_cap_w"]
+        real_prof = _read_gpu_profile(gdev) or cfg["gpu.power_profile"]
+        prof_ok = real_w == cfg["gpu.power_cap_w"] and bool(re.search(rf"\b{GPU_PROFILES[cfg['gpu.power_profile']]}\s+[A-Z0-9_]+\*", _read(gdev / "pp_power_profile_mode")))
+        hw.append({"label": "GPU Power & Profile", "status": "active" if prof_ok else "inactive", "detail": f"{real_w} W TGP · {real_prof}"})
 
     scx, scx_on = cfg["cpu.scx_scheduler"], _run_q(["pgrep", "-x", "scx_lavd"]) == 0
+    real_epp = _read(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or cfg["cpu.epp"]
     if scx != "off" and not scx_on:
         hw.append({"label": "Hybrid Scheduler (scx_lavd)", "status": "inactive", "detail": f"'{scx}' selected, daemon not running."})
     elif scx != "off" or cfg["cpu.stapm_limit_w"] != 28 or cfg["cpu.epp"] != "balance_performance":
-        hw.append({"label": "CPU Power & Scheduler", "status": "active", "detail": f"{cfg['cpu.stapm_limit_w']}/{cfg['cpu.slow_limit_w']}/{cfg['cpu.fast_limit_w']} W · EPP '{cfg['cpu.epp']}' · {scx if scx_on else 'EEVDF'}"})
+        hw.append({"label": "CPU Power & Scheduler", "status": "active", "detail": f"{cfg['cpu.stapm_limit_w']}/{cfg['cpu.slow_limit_w']}/{cfg['cpu.fast_limit_w']} W · EPP '{real_epp}' · {scx if scx_on else 'EEVDF'}"})
     if cfg["cpu.hybrid_pin_background"] or cfg["cpu.irq_pin_zen4c"]:
         hw.append({"label": "Zen 4c Isolation", "status": "active", "detail": "Background tasks / I/O IRQs pinned to Zen 4c."})
 
@@ -1174,27 +1304,30 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
     if boot_info["grub_srso_off"] or boot_info["srso_off_active"]:
         hw.append({"label": "Zen 4 SRSO Bypass", "status": "active" if boot_info["srso_off_active"] else "inactive", "detail": "Active." if boot_info["srso_off_active"] else "Reboot required."})
 
-    gs = normalize_upscaler(((saved.get(aid) if (aid and aid in saved) else saved.get("_default")) or {}).get("settings"))
-    fres, gsup, dwh = gs["force_render_res"], gs["gamescope_upscaler"], (disp_res.split("@")[0] if disp_res else "")
-    if pid and gsup != "default":
-        gs_key = (pid, gsup, int(gs.get("gamescope_sharpness", 5)))
-        if _LAST_GS_APPLIED != gs_key:
-            apply_gamescope_live(gs)
-            _LAST_GS_APPLIED = gs_key
-
+    dwh = base_disp
     gm: list[dict[str, str]] = []
     def gitem(lbl: str, conf: bool, state: str, detail: str, arm_m: str) -> None:
         if conf:
             gm.append({"label": lbl, "status": state if pid else "standby", "detail": detail if pid else arm_m})
 
-    gs_active = bool(win_res and dwh and win_res != dwh)
-    gitem(
-        "Gamescope Upscaler",
-        fres != "native" or gsup != "default",
-        "active" if gs_active else "inactive",
-        f"{win_res} → {dwh} ({gsup.upper()})" if gs_active else f"Rendering at native {dwh or 'res'} — pick sub-native Render Res & restart game.",
-        f"Armed ({fres}, {gsup.upper()})",
-    )
+    want_fid = GS_FILTER_IDS.get(gsup, 0)
+    want_fname = GS_FILTER_NAMES.get(want_fid, gsup.upper())
+    real_fid = gs_live.get("filter_id")
+    real_fname = gs_live.get("filter_name") or want_fname
+    real_sharp = gs_live.get("sharpness")
+    fsr_fb = gs_live.get("fsr_feedback")
+    sub_native = bool(win_res and dwh and win_res != dwh)
+    sharp_txt = f" (Sharp {real_sharp})" if (real_fname in ("FSR", "NIS", "SGSR") and real_sharp is not None) else ""
+    hw_txt = " · HW Verified" if fsr_fb == 1 else ""
+    if sub_native and (real_fid is None or real_fid == want_fid):
+        gs_st, gs_dt = "active", f"{win_res} → {disp_res or dwh} · {real_fname}{sharp_txt}{hw_txt}"
+    elif sub_native:
+        gs_st, gs_dt = "inactive", f"{win_res} → {disp_res or dwh} · Gamescope is {real_fname} (wanted {want_fname})"
+    elif fres == "native":
+        gs_st, gs_dt = "na", f"Rendering at native {dwh or 'res'} — upscaler activates only below native."
+    else:
+        gs_st, gs_dt = "inactive", f"Rendering at native {dwh or 'res'} (wanted {fres}) — lower in-game res or restart game."
+    gitem("Gamescope Upscaler", fres != "native" or gsup != "default", gs_st, gs_dt, f"Armed ({fres}, {want_fname})")
     cas_ok = any("vkbasalt" in l for l in libs)
     gitem("FidelityFX CAS", gs["cas_sharpen"] > 0, "active" if cas_ok else "inactive", f"Active ({gs['cas_sharpen']}%)" if cas_ok else ("Select GE-Proton & restart game." if not is_ge else "Restart game."), f"Armed ({gs['cas_sharpen']}%)")
 
@@ -1238,7 +1371,6 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
 
     gitem("Kernel 7.2 NTSync", bool(cfg["proton.ntsync"]), "active" if ntsync_fd else "inactive", "Active (/dev/ntsync)." if ntsync_fd else "Restart game.", "Armed.")
 
-    wl_ok = any("winewayland" in l for l in libs)
     if wl_ok:
         wl_st, wl_dt = "active", "Active (winewayland.drv)."
     elif fres != "native" and penv.get("PROTON_ENABLE_WAYLAND") == "1":
@@ -1247,7 +1379,7 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
         wl_st, wl_dt = "inactive", "Select GE-Proton & restart game." if not is_ge else "Restart game to activate."
     gitem("Native Wine Wayland", bool(cfg["proton.wayland"]), wl_st, wl_dt, "Armed (GE-Proton, native res).")
 
-    return {"running_app_id": aid, "running_app_name": aname, "game_pid": pid, "game_exe": exe, "proton_used": proton, "is_ge_proton_used": is_ge, "graphics_api": api, "display_res": disp_res, "window_res": win_res, "hardware_items": hw, "game_items": gm}
+    return {"running_app_id": aid, "running_app_name": aname, "game_pid": pid, "game_exe": exe, "proton_used": proton, "is_ge_proton_used": is_ge, "graphics_api": api, "display_res": disp_res, "window_res": win_res, "gamescope_filter": real_fname, "gamescope_sharpness": real_sharp, "gamescope_fsr_feedback": fsr_fb, "hardware_items": hw, "game_items": gm}
 
 
 # --- Decky Plugin Class ---
@@ -1536,6 +1668,7 @@ def auto_update() -> bool:
         sha_path.write_text(remote_sha + "\n", "utf-8")
         if new_etag:
             etag_path.write_text(new_etag + "\n", "utf-8")
+        _run_q([sys.executable, str(plugin_dir / "main.py"), "sync-hooks"])
         ensure_decky_compat()
         _run_q(["systemctl", "restart", "plugin_loader.service"])
         return True
@@ -1554,6 +1687,8 @@ if __name__ == "__main__":
         ensure_decky_compat()
     elif act == "auto-update":
         auto_update()
+    elif act == "sync-hooks":
+        apply_proton_settings(load_config())
     elif act == "factory-reset-guard":
         factory_reset_guard()
     elif act == "init":
