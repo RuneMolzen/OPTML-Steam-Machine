@@ -1341,6 +1341,92 @@ def ensure_decky_compat() -> None:
         pass
 
 
+def auto_update() -> bool:
+    """Check GitHub for a newer OPTML commit (ETag-cached, ~0 overhead) and atomically update plugin files."""
+    import py_compile, tempfile, urllib.error
+
+    try:
+        repo = os.environ.get("OPTML_REPO", "RuneMolzen/OPTML-Steam-Machine").strip()
+        ref = os.environ.get("OPTML_REF", "main").strip()
+        sha_path, etag_path = STATE / "installed_sha", STATE / "github_etag"
+        local_sha = _read(sha_path)
+        etag = _read(etag_path) if local_sha else ""
+
+        headers = {"Accept": "application/vnd.github.sha", "User-Agent": "OPTML-Steam-Machine"}
+        if etag:
+            headers["If-None-Match"] = etag
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/commits/{ref}", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                remote_sha = resp.read().decode("utf-8", "ignore").strip()
+                new_etag = (resp.headers.get("ETag") or "").strip()
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return False
+            return False
+
+        if not re.fullmatch(r"[0-9a-f]{40}", remote_sha):
+            return False
+        STATE.mkdir(parents=True, exist_ok=True)
+        if remote_sha == local_sha:
+            if new_etag and new_etag != etag:
+                etag_path.write_text(new_etag + "\n", "utf-8")
+            return False
+
+        _, _, home = _deck_user()
+        plugin_dir = home / "homebrew/plugins/OPTML"
+        dist_dir = plugin_dir / "dist"
+        if not plugin_dir.is_dir():
+            return False
+
+        with tempfile.TemporaryDirectory(prefix="optml-upd-") as td:
+            tgz = Path(td) / "src.tar.gz"
+            dl = subprocess.run(
+                ["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "45", f"https://codeload.github.com/{repo}/tar.gz/{remote_sha}", "-o", str(tgz)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if dl.returncode != 0 or not tgz.is_file():
+                return False
+            with tarfile.open(tgz, "r:gz") as tf:
+                tf.extractall(td)
+            roots = [p for p in Path(td).iterdir() if p.is_dir()]
+            if not roots:
+                return False
+            src_pkg = roots[0] / "decky-optml"
+            files_map = [
+                (src_pkg / "plugin.json", plugin_dir / "plugin.json", 0o644),
+                (src_pkg / "package.json", plugin_dir / "package.json", 0o644),
+                (src_pkg / "main.py", plugin_dir / "main.py", 0o755),
+                (src_pkg / "dist/index.js", dist_dir / "index.js", 0o644),
+            ]
+            for src, _, _ in files_map:
+                if not src.is_file() or src.stat().st_size == 0:
+                    return False
+            py_compile.compile(str(src_pkg / "main.py"), doraise=True)
+
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            for src, dst, mode in files_map:
+                tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
+                shutil.copyfile(src, tmp_dst)
+                os.chown(tmp_dst, 0, 0)
+                os.chmod(tmp_dst, mode)
+                os.replace(tmp_dst, dst)
+            os.chown(plugin_dir, 0, 0)
+            os.chown(dist_dir, 0, 0)
+            os.chmod(plugin_dir, 0o755)
+            os.chmod(dist_dir, 0o755)
+
+        sha_path.write_text(remote_sha + "\n", "utf-8")
+        if new_etag:
+            etag_path.write_text(new_etag + "\n", "utf-8")
+        ensure_decky_compat()
+        _run_q(["systemctl", "restart", "plugin_loader.service"])
+        return True
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
     act = sys.argv[1] if len(sys.argv) > 1 else ""
     if act == "boot":
@@ -1350,6 +1436,8 @@ if __name__ == "__main__":
     elif act == "mark-stable":
         _write_unclean(0)
         ensure_decky_compat()
+    elif act == "auto-update":
+        auto_update()
     elif act == "factory-reset-guard":
         factory_reset_guard()
     elif act == "init":

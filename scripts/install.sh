@@ -34,7 +34,7 @@ fi
 
 if [ "${UNINSTALL}" -eq 1 ]; then
   [ -f "${ENGINE}" ] && $SUDO /usr/bin/python3 "${ENGINE}" uninstall || true
-  for svc in optml-apply.service optml-mark-stable.timer optml-mark-stable.service optml-resume.service optml-factory-reset-guard.service; do
+  for svc in optml-apply.service optml-mark-stable.timer optml-mark-stable.service optml-resume.service optml-factory-reset-guard.service optml-autoupdate.timer optml-autoupdate.service; do
     $SUDO systemctl disable --now "${svc}" 2>/dev/null || true
     $SUDO rm -f "/etc/systemd/system/${svc}"
   done
@@ -183,12 +183,46 @@ TimeoutStopSec=20s
 WantedBy=multi-user.target
 EOF
 
+$SUDO tee /etc/systemd/system/optml-autoupdate.service >/dev/null <<EOF
+[Unit]
+Description=OPTML Auto-Update Check (GitHub main)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 ${ENGINE} auto-update
+EOF
+
+$SUDO tee /etc/systemd/system/optml-autoupdate.timer >/dev/null <<'EOF'
+[Unit]
+Description=OPTML Auto-Update Timer (on boot + every 3h awake, never wakes sleep)
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=3h
+AccuracySec=5min
+WakeSystem=false
+Persistent=false
+Unit=optml-autoupdate.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# Record installed commit SHA so the first auto-update check is a no-op if already current
+CUR_SHA="$(curl -fsSL --connect-timeout 4 --max-time 8 -H 'Accept: application/vnd.github.sha' -H 'User-Agent: OPTML-Steam-Machine' "https://api.github.com/repos/${OPTML_REPO:-RuneMolzen/OPTML-Steam-Machine}/commits/${OPTML_REF:-main}" 2>/dev/null || true)"
+if printf '%s' "${CUR_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+  printf '%s\n' "${CUR_SHA}" | $SUDO tee /etc/optml/state/installed_sha >/dev/null
+fi
+
 $SUDO /usr/bin/python3 "${ENGINE}" init
 [ "${WITH_GE}" -eq 1 ] && $SUDO /usr/bin/python3 -c "import sys; sys.path.insert(0, '${PLUGIN_DIR}'); import main; main.install_latest_ge_proton()"
 
 $SUDO systemctl daemon-reload
-$SUDO systemctl enable optml-apply.service optml-mark-stable.timer optml-resume.service optml-factory-reset-guard.service
-$SUDO systemctl start optml-mark-stable.timer optml-factory-reset-guard.service
+$SUDO systemctl enable optml-apply.service optml-mark-stable.timer optml-resume.service optml-factory-reset-guard.service optml-autoupdate.timer
+$SUDO systemctl start optml-mark-stable.timer optml-factory-reset-guard.service optml-autoupdate.timer
 $SUDO systemctl enable --now plugin_loader.service 2>/dev/null || true
 $SUDO systemctl restart plugin_loader.service
 
