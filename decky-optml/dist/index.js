@@ -235,11 +235,21 @@ function restoreFocusWithScroll(el, closeFn) {
         sc.scrollTop = top; focusNode(el); };
     requestAnimationFrame(() => { apply(); setTimeout(apply, 30); });
 }
+function useDeduped() {
+    const last = SP_REACT.useRef(0);
+    return (fn) => {
+        const now = Date.now();
+        if (now - last.current < 120)
+            return;
+        last.current = now;
+        fn();
+    };
+}
 function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelect }) {
     const [open, setOpen] = SP_REACT.useState(false);
     const trigRef = SP_REACT.useRef(null);
     const actRef = SP_REACT.useRef(null);
-    const lastActRef = SP_REACT.useRef(0);
+    const dedupe = useDeduped();
     const cur = opts.find((o) => o[0] === value);
     SP_REACT.useEffect(() => { if (disabled && open)
         setOpen(false); }, [disabled, open]);
@@ -248,18 +258,7 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
             requestAnimationFrame(() => { focusNode(actRef.current); actRef.current?.scrollIntoView({ block: "nearest" }); });
     }, [open]);
     const close = () => restoreFocusWithScroll(trigRef.current, () => setOpen(false));
-    const toggleOpen = () => {
-        if (disabled)
-            return;
-        const now = Date.now();
-        if (now - lastActRef.current < 120)
-            return;
-        lastActRef.current = now;
-        if (open)
-            close();
-        else
-            setOpen(true);
-    };
+    const toggleOpen = () => !disabled && dedupe(() => (open ? close() : setOpen(true)));
     const sub = disabled && disabledReason ? SP_JSX.jsx("span", { style: { color: "#fbbf24" }, children: disabledReason }) : cur ? (desc ? `${desc} — ${cur[2]}` : cur[2]) : desc;
     return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { style: { width: "100%", opacity: disabled ? 0.48 : 1 }, children: [SP_JSX.jsx(DFL.Field, { ref: trigRef, label: label, description: sub, focusable: !disabled, highlightOnFocus: !disabled, childrenLayout: "below", bottomSeparator: open && !disabled ? "none" : "standard", onActivate: toggleOpen, onClick: toggleOpen, children: SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", background: open ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.09)", borderRadius: 4, padding: "6px 10px", fontSize: 12, fontWeight: 500 }, children: [SP_JSX.jsx("span", { children: cur ? cur[1] : "Select..." }), SP_JSX.jsx("span", { style: { opacity: 0.75, marginLeft: 8 }, children: disabled ? "🔒" : open ? "▲" : "▼" })] }) }), open && !disabled && (SP_JSX.jsx(DFL.Focusable, { "flow-children": "column", onCancel: (e) => { e.stopPropagation(); e.preventDefault(); close(); }, style: { display: "flex", flexDirection: "column", gap: 4, padding: "4px 0 10px 8px", borderLeft: "2px solid rgba(110,231,183,.55)", marginBottom: 6 }, children: opts.map(([k, lbl, hint], i) => {
                         const sel = k === value || (!cur && i === 0);
@@ -269,14 +268,8 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
 function Accordion({ title, count = 0, defaultOpen = true, children }) {
     const [open, setOpen] = SP_REACT.useState(defaultOpen);
     const ref = SP_REACT.useRef(null);
-    const lastActRef = SP_REACT.useRef(0);
-    const toggle = () => {
-        const now = Date.now();
-        if (now - lastActRef.current < 120)
-            return;
-        lastActRef.current = now;
-        restoreFocusWithScroll(ref.current, () => setOpen((p) => !p));
-    };
+    const dedupe = useDeduped();
+    const toggle = () => dedupe(() => restoreFocusWithScroll(ref.current, () => setOpen((p) => !p)));
     return (SP_JSX.jsxs("div", { style: { marginTop: 6 }, children: [SP_JSX.jsx(DFL.Field, { ref: ref, focusable: true, highlightOnFocus: true, padding: "compact", bottomSeparator: open ? "thick" : "standard", onActivate: toggle, onClick: toggle, label: SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", width: "100%", fontWeight: 700, fontSize: 12, letterSpacing: "0.03em", textTransform: "uppercase", color: "#e5e7eb" }, children: [SP_JSX.jsxs("span", { children: [title, count > 0 && SP_JSX.jsxs("span", { style: { color: "#6ee7b7", marginLeft: 6 }, children: ["\u2022 ", count] })] }), SP_JSX.jsx("span", { style: { opacity: 0.75 }, children: open ? "▾" : "▸" })] }) }), open && SP_JSX.jsx(DFL.PanelSection, { children: children })] }));
 }
 const SliderRow = (p) => (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: p.label, description: p.desc, value: p.value, min: p.min, max: p.max, step: p.step, valueSuffix: p.suffix, showValue: true, resetValue: p.reset, disabled: p.disabled, onChange: p.onChange }) }));
@@ -352,8 +345,8 @@ function OptmlPanel() {
     const [renameTxt, setRenameTxt] = SP_REACT.useState("");
     const [delId, setDelId] = SP_REACT.useState(null);
     const presetsRef = SP_REACT.useRef(null);
-    const presetsActRef = SP_REACT.useRef(0);
-    const tabActRef = SP_REACT.useRef(0);
+    const dedupePreset = useDeduped();
+    const dedupeTab = useDeduped();
     const busyRef = SP_REACT.useRef(false);
     const prevGeRef = SP_REACT.useRef("idle");
     const timerRef = SP_REACT.useRef(null);
@@ -543,19 +536,10 @@ function OptmlPanel() {
                         ["proton", upMods + vkMods + syncMods ? `Proton • ${upMods + vkMods + syncMods}` : "Proton"],
                         ["status", warnCount ? `Status ⚠ ${warnCount}` : "Status"],
                     ].map(([id, lbl]) => {
-                        const pickTab = () => {
-                            const now = Date.now();
-                            if (now - tabActRef.current < 120)
-                                return;
-                            tabActRef.current = now;
-                            setTab(id);
-                            if (id === "status")
-                                refresh(false);
-                        };
+                        const pickTab = () => dedupeTab(() => { setTab(id); if (id === "status")
+                            refresh(false); });
                         return (SP_JSX.jsx(DFL.Focusable, { tabIndex: 0, focusClassName: "focused", className: `optml-tab${tab === id ? " active" : ""}`, onActivate: pickTab, onClick: pickTab, children: lbl }, id));
-                    }) }) }), tab === "hardware" ? (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "Presets & Mode", children: [data.last_safe_reason && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { style: { background: "rgba(248,113,113,.14)", border: "1px solid rgba(248,113,113,.45)", borderRadius: 6, padding: "6px 8px", fontSize: 11, color: "#fca5a5", width: "100%", boxSizing: "border-box" }, children: data.last_safe_reason }) })), (!instant || dirty.length > 0 || (data.is_temp_active && persist)) && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: applying, onClick: () => commit(draft, persist, true), children: applying ? "Applying..." : dirty.length ? `Apply ${dirty.length} Change(s) (${persist ? "Save" : "Temp"})` : "Save Active Settings" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { style: { width: "100%" }, children: [SP_JSX.jsx(DFL.Field, { ref: presetsRef, label: "Custom Presets", description: matchedPreset ? `${matchedPreset.name} — ${summarizePreset(matchedPreset.config, stock)}` : "Load, overwrite, rename or delete presets", focusable: true, highlightOnFocus: true, childrenLayout: "below", bottomSeparator: presetsOpen ? "none" : "standard", onActivate: () => { const n = Date.now(); if (n - presetsActRef.current < 120)
-                                                return; presetsActRef.current = n; presetsOpen ? closePresets() : setPresetsOpen(true); }, onClick: () => { const n = Date.now(); if (n - presetsActRef.current < 120)
-                                                return; presetsActRef.current = n; presetsOpen ? closePresets() : setPresetsOpen(true); }, children: SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", background: presetsOpen ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.09)", borderRadius: 4, padding: "6px 10px", fontSize: 12, fontWeight: 500 }, children: [SP_JSX.jsx("span", { children: matchedPreset ? `● ${matchedPreset.name} (${presets.length})` : presets.length ? `${presets.length} saved` : "None saved" }), SP_JSX.jsx("span", { style: { opacity: 0.75 }, children: presetsOpen ? "▲" : "▼" })] }) }), presetsOpen && (SP_JSX.jsx(DFL.Focusable, { "flow-children": "column", onCancel: (e) => { e.stopPropagation(); e.preventDefault(); closePresets(); }, style: { display: "flex", flexDirection: "column", gap: 8, padding: "6px 0 10px 8px", borderLeft: "2px solid rgba(110,231,183,.55)", marginBottom: 6 }, children: !presets.length ? (SP_JSX.jsx("div", { style: { fontSize: 11, opacity: 0.8, padding: "4px 6px" }, children: "No presets yet. Click \"+ Save Preset\" below." })) : (presets.map((p) => {
+                    }) }) }), tab === "hardware" ? (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "Presets & Mode", children: [data.last_safe_reason && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { style: { background: "rgba(248,113,113,.14)", border: "1px solid rgba(248,113,113,.45)", borderRadius: 6, padding: "6px 8px", fontSize: 11, color: "#fca5a5", width: "100%", boxSizing: "border-box" }, children: data.last_safe_reason }) })), (!instant || dirty.length > 0 || (data.is_temp_active && persist)) && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: applying, onClick: () => commit(draft, persist, true), children: applying ? "Applying..." : dirty.length ? `Apply ${dirty.length} Change(s) (${persist ? "Save" : "Temp"})` : "Save Active Settings" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { style: { width: "100%" }, children: [SP_JSX.jsx(DFL.Field, { ref: presetsRef, label: "Custom Presets", description: matchedPreset ? `${matchedPreset.name} — ${summarizePreset(matchedPreset.config, stock)}` : "Load, overwrite, rename or delete presets", focusable: true, highlightOnFocus: true, childrenLayout: "below", bottomSeparator: presetsOpen ? "none" : "standard", onActivate: () => dedupePreset(() => (presetsOpen ? closePresets() : setPresetsOpen(true))), onClick: () => dedupePreset(() => (presetsOpen ? closePresets() : setPresetsOpen(true))), children: SP_JSX.jsxs("div", { style: { display: "flex", justifyContent: "space-between", background: presetsOpen ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.09)", borderRadius: 4, padding: "6px 10px", fontSize: 12, fontWeight: 500 }, children: [SP_JSX.jsx("span", { children: matchedPreset ? `● ${matchedPreset.name} (${presets.length})` : presets.length ? `${presets.length} saved` : "None saved" }), SP_JSX.jsx("span", { style: { opacity: 0.75 }, children: presetsOpen ? "▲" : "▼" })] }) }), presetsOpen && (SP_JSX.jsx(DFL.Focusable, { "flow-children": "column", onCancel: (e) => { e.stopPropagation(); e.preventDefault(); closePresets(); }, style: { display: "flex", flexDirection: "column", gap: 8, padding: "6px 0 10px 8px", borderLeft: "2px solid rgba(110,231,183,.55)", marginBottom: 6 }, children: !presets.length ? (SP_JSX.jsx("div", { style: { fontSize: 11, opacity: 0.8, padding: "4px 6px" }, children: "No presets yet. Click \"+ Save Preset\" below." })) : (presets.map((p) => {
                                                 const matched = configsEqual(p.config, draft, stock);
                                                 return (SP_JSX.jsxs("div", { style: { background: "rgba(255,255,255,.04)", borderRadius: 6, padding: 6, display: "flex", flexDirection: "column", gap: 5 }, children: [SP_JSX.jsxs(DFL.DialogButton, { style: { textAlign: "left", padding: "7px 10px", background: matched ? "rgba(110,231,183,.18)" : undefined }, onClick: (e) => {
                                                                 e.stopPropagation();

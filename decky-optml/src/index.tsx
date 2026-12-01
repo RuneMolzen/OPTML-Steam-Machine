@@ -230,13 +230,23 @@ function restoreFocusWithScroll(el: HTMLElement | null, closeFn: () => void) {
   requestAnimationFrame(() => { apply(); setTimeout(apply, 30); });
 }
 
+function useDeduped() {
+  const last = useRef(0);
+  return (fn: () => void) => {
+    const now = Date.now();
+    if (now - last.current < 120) return;
+    last.current = now;
+    fn();
+  };
+}
+
 function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelect }: {
   label: string; desc?: string; opts: Opt[]; value?: string; disabled?: boolean; disabledReason?: string; onSelect: (v: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const trigRef = useRef<HTMLDivElement | null>(null);
   const actRef = useRef<HTMLDivElement | null>(null);
-  const lastActRef = useRef(0);
+  const dedupe = useDeduped();
   const cur = opts.find((o) => o[0] === value);
 
   useEffect(() => { if (disabled && open) setOpen(false); }, [disabled, open]);
@@ -245,13 +255,7 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
   }, [open]);
 
   const close = () => restoreFocusWithScroll(trigRef.current, () => setOpen(false));
-  const toggleOpen = () => {
-    if (disabled) return;
-    const now = Date.now();
-    if (now - lastActRef.current < 120) return;
-    lastActRef.current = now;
-    if (open) close(); else setOpen(true);
-  };
+  const toggleOpen = () => !disabled && dedupe(() => (open ? close() : setOpen(true)));
   const sub = disabled && disabledReason ? <span style={{ color: "#fbbf24" }}>{disabledReason}</span> : cur ? (desc ? `${desc} — ${cur[2]}` : cur[2]) : desc;
 
   return (
@@ -303,13 +307,8 @@ function SelectRow({ label, desc, opts, value, disabled, disabledReason, onSelec
 function Accordion({ title, count = 0, defaultOpen = true, children }: { title: string; count?: number; defaultOpen?: boolean; children: any }) {
   const [open, setOpen] = useState(defaultOpen);
   const ref = useRef<HTMLDivElement | null>(null);
-  const lastActRef = useRef(0);
-  const toggle = () => {
-    const now = Date.now();
-    if (now - lastActRef.current < 120) return;
-    lastActRef.current = now;
-    restoreFocusWithScroll(ref.current, () => setOpen((p) => !p));
-  };
+  const dedupe = useDeduped();
+  const toggle = () => dedupe(() => restoreFocusWithScroll(ref.current, () => setOpen((p) => !p)));
   return (
     <div style={{ marginTop: 6 }}>
       <Field
@@ -424,8 +423,8 @@ function OptmlPanel() {
   const [delId, setDelId] = useState<string | null>(null);
 
   const presetsRef = useRef<HTMLDivElement | null>(null);
-  const presetsActRef = useRef(0);
-  const tabActRef = useRef(0);
+  const dedupePreset = useDeduped();
+  const dedupeTab = useDeduped();
   const busyRef = useRef(false);
   const prevGeRef = useRef("idle");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -620,13 +619,7 @@ function OptmlPanel() {
               ["status", warnCount ? `Status ⚠ ${warnCount}` : "Status"],
             ] as const
           ).map(([id, lbl]) => {
-            const pickTab = () => {
-              const now = Date.now();
-              if (now - tabActRef.current < 120) return;
-              tabActRef.current = now;
-              setTab(id);
-              if (id === "status") refresh(false);
-            };
+            const pickTab = () => dedupeTab(() => { setTab(id); if (id === "status") refresh(false); });
             return (
               <Focusable
                 key={id}
@@ -672,8 +665,8 @@ function OptmlPanel() {
                   highlightOnFocus
                   childrenLayout="below"
                   bottomSeparator={presetsOpen ? "none" : "standard"}
-                  onActivate={() => { const n = Date.now(); if (n - presetsActRef.current < 120) return; presetsActRef.current = n; presetsOpen ? closePresets() : setPresetsOpen(true); }}
-                  onClick={() => { const n = Date.now(); if (n - presetsActRef.current < 120) return; presetsActRef.current = n; presetsOpen ? closePresets() : setPresetsOpen(true); }}
+                  onActivate={() => dedupePreset(() => (presetsOpen ? closePresets() : setPresetsOpen(true)))}
+                  onClick={() => dedupePreset(() => (presetsOpen ? closePresets() : setPresetsOpen(true)))}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", background: presetsOpen ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.09)", borderRadius: 4, padding: "6px 10px", fontSize: 12, fontWeight: 500 }}>
                     <span>{matchedPreset ? `● ${matchedPreset.name} (${presets.length})` : presets.length ? `${presets.length} saved` : "None saved"}</span>

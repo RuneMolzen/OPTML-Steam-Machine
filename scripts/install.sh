@@ -24,11 +24,13 @@ if [ "$(id -u)" -eq 0 ]; then
 elif sudo -n true 2>/dev/null; then
   SUDO="sudo -n"
 else
+  TTY_IN=""
+  [ -r /dev/tty ] && [ -w /dev/tty ] && TTY_IN="/dev/tty"
   if passwd -S "${DECK_USER}" 2>/dev/null | awk '{print $2}' | grep -Eq '^(NP|L)$'; then
     echo "=== First-Time Setup: Set a Linux password for '${DECK_USER}' ==="
-    passwd "${DECK_USER}" </dev/tty
+    if [ -n "${TTY_IN}" ]; then passwd "${DECK_USER}" <"${TTY_IN}"; else passwd "${DECK_USER}"; fi
   fi
-  sudo -v </dev/tty
+  if [ -n "${TTY_IN}" ]; then sudo -v <"${TTY_IN}"; else sudo -v; fi
   SUDO="sudo"
 fi
 
@@ -39,7 +41,7 @@ if [ "${UNINSTALL}" -eq 1 ]; then
     $SUDO rm -f "/etc/systemd/system/${svc}"
   done
   $SUDO systemctl daemon-reload
-  $SUDO rm -rf "${PLUGIN_DIR}" /etc/optml /etc/sudoers.d/optml /etc/profile.d/optml.sh /usr/local/bin/optml "${DECK_HOME}/.local/bin/optml" "${DECK_HOME}/.config/optml" /etc/systemd/system/*.d/optml-zen4c.conf "${DECK_HOME}/.config/systemd/user"/*.d/optml-zen4c.conf
+  $SUDO rm -rf "${PLUGIN_DIR}" /etc/optml /etc/sudoers.d/optml /etc/profile.d/optml.sh /usr/local/bin/optml "${DECK_HOME}/.local/bin/optml" "${DECK_HOME}/.config/optml" /etc/systemd/system/*.d/optml-zen4c.conf /etc/systemd/system/scx.service.d/optml.conf "${DECK_HOME}/.config/systemd/user"/*.d/optml-zen4c.conf
   $SUDO systemctl try-restart plugin_loader.service 2>/dev/null || true
   echo "OPTML Tuning uninstalled cleanly. Reboot once for stock kernel flags."
   exit 0

@@ -8,7 +8,7 @@ from typing import Any
 ETC = Path("/etc/optml")
 STATE = ETC / "state"
 CONFIG_PATH, PRESETS_PATH, UPSCALERS_PATH, FAILED_PATH = ETC / "config.json", ETC / "presets.json", ETC / "game_upscalers.json", ETC / "config.failed.json"
-UNCLEAN_PATH, SAFE_REASON_PATH = STATE / "unclean_boots", STATE / "last_safe_mode_reason"
+UNCLEAN_PATH, SAFE_REASON_PATH, BOOT_FLAGS_PATH = STATE / "unclean_boots", STATE / "last_safe_mode_reason", STATE / "boot_flags.json"
 TRIM_STATE = Path("/run/optml-trimmed-services.json")
 SAFE_TRIGGERS = (Path("/home/deck/OPTML_SAFE_MODE"), Path("/efi/OPTML_SAFE_MODE"))
 TRIM_SERVICES = ("gpu-trace.service", "steamos-log-submitter.service", "steamos-devkit-service.service", "cups.service")
@@ -153,6 +153,28 @@ def _read(p: Path, default: str = "") -> str:
 
 def _write(p: Path, val: str) -> None:
     p.write_text(f"{val}\n", "utf-8")
+
+
+def _write_if(p: Path, val: str, bracketed: bool = False) -> bool:
+    """Write val to sysfs/procfs path only if it exists and differs; returns True on write."""
+    if not p.exists():
+        return False
+    cur = _read(p)
+    if (f"[{val}]" in cur) if bracketed else (cur == val):
+        return False
+    try:
+        _write(p, val)
+        return True
+    except OSError:
+        return False
+
+
+def _safe_extract(tf: tarfile.TarFile, dest: str | Path) -> None:
+    """Python 3.12+/3.14-safe tar extraction with data filter fallback."""
+    try:
+        tf.extractall(path=dest, filter="data")
+    except TypeError:
+        tf.extractall(path=dest)
 
 
 def _atomic_json(path: Path, obj: Any) -> None:
@@ -741,7 +763,7 @@ def install_latest_ge_proton(progress_cb: Any = None) -> dict[str, Any]:
             for m in tf.getmembers():
                 if not str((compat_dir / m.name).resolve()).startswith(base_res):
                     raise RuntimeError(f"Unsafe path in archive: {m.name}")
-            tf.extractall(path=compat_dir)
+            _safe_extract(tf, compat_dir)
 
         if ext := next((compat_dir / c for c in cands if (compat_dir / c).is_dir()), None):
             _chown_tree(ext, uid, gid)
@@ -764,24 +786,27 @@ def _gpu_dev() -> Path:
 
 def _smu_req(box: tuple[int, int, int], msg: int, arg0: int = 0) -> int:
     cmd_r, rsp_r, arg_r = box
-    with open("/sys/bus/pci/devices/0000:00:00.0/config", "r+b", buffering=0) as cfg:
-        def w32(a: int, v: int) -> None:
-            cfg.seek(0xB8); cfg.write(struct.pack("<I", a)); cfg.seek(0xBC); cfg.write(struct.pack("<I", v & 0xFFFFFFFF))
-        cfg.seek(0xB8)
-        orig = cfg.read(4)
-        try:
-            w32(rsp_r, 0)
-            for i in range(6):
-                w32(arg_r + i * 4, arg0 if i == 0 else 0)
-            w32(cmd_r, msg)
-            for _ in range(2500):
-                cfg.seek(0xB8); cfg.write(struct.pack("<I", rsp_r)); cfg.seek(0xBC)
-                if (rsp := struct.unpack("<I", cfg.read(4))[0]) != 0:
-                    return rsp
-                time.sleep(0.001)
-            return 0
-        finally:
-            cfg.seek(0xB8); cfg.write(orig)
+    try:
+        with open("/sys/bus/pci/devices/0000:00:00.0/config", "r+b", buffering=0) as cfg:
+            def w32(a: int, v: int) -> None:
+                cfg.seek(0xB8); cfg.write(struct.pack("<I", a)); cfg.seek(0xBC); cfg.write(struct.pack("<I", v & 0xFFFFFFFF))
+            cfg.seek(0xB8)
+            orig = cfg.read(4)
+            try:
+                w32(rsp_r, 0)
+                for i in range(6):
+                    w32(arg_r + i * 4, arg0 if i == 0 else 0)
+                w32(cmd_r, msg)
+                for _ in range(2500):
+                    cfg.seek(0xB8); cfg.write(struct.pack("<I", rsp_r)); cfg.seek(0xBC)
+                    if (rsp := struct.unpack("<I", cfg.read(4))[0]) != 0:
+                        return rsp
+                    time.sleep(0.001)
+                return 0
+            finally:
+                cfg.seek(0xB8); cfg.write(orig)
+    except OSError:
+        return 0xFF
 
 
 def _hybrid_cpus() -> tuple[set[int], set[int], set[int]]:
@@ -869,56 +894,55 @@ def _pin_bg_procs(aff: set[int]) -> int:
 
 def _sync_bg_cpuset(enabled: bool, all_c: set[int], z4c_c: set[int]) -> None:
     """Kernel-enforced systemd cgroup v2 AllowedCPUs drop-ins for background services (zero polling overhead)."""
-    target_list = ",".join(str(c) for c in sorted(z4c_c if (enabled and z4c_c) else all_c))
-    want = f"[Service]\nAllowedCPUs={target_list}\n"
-    sys_changed, usr_changed = False, False
-
-    for unit in BG_SYS_UNITS:
-        drop = Path(f"/etc/systemd/system/{unit}.d/optml-zen4c.conf")
-        if enabled and z4c_c:
-            if _read(drop) != want.strip():
-                drop.parent.mkdir(parents=True, exist_ok=True)
-                drop.write_text(want, "utf-8")
-                sys_changed = True
-                _run_q(["systemctl", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
-        elif drop.exists():
-            drop.unlink(missing_ok=True)
-            try:
-                drop.parent.rmdir()
-            except OSError:
-                pass
-            sys_changed = True
-            _run_q(["systemctl", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
-    if sys_changed:
-        _run_q(["systemctl", "daemon-reload"])
-
+    target = ",".join(str(c) for c in sorted(z4c_c if (enabled and z4c_c) else all_c))
+    want = f"[Service]\nAllowedCPUs={target}\n"
     uid, gid, home = _deck_user()
-    udir = home / ".config" / "systemd" / "user"
     rt = f"/run/user/{uid}"
-    for unit in BG_USR_UNITS:
-        drop = udir / f"{unit}.d" / "optml-zen4c.conf"
-        if enabled and z4c_c:
-            if _read(drop) != want.strip():
-                drop.parent.mkdir(parents=True, exist_ok=True)
-                for p in (home / ".config", home / ".config/systemd", udir, drop.parent):
-                    if p.exists():
-                        os.chown(p, uid, gid)
-                drop.write_text(want, "utf-8")
-                os.chown(drop, uid, gid)
-                usr_changed = True
-                if Path(f"{rt}/bus").exists():
-                    _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
-        elif drop.exists():
-            drop.unlink(missing_ok=True)
-            try:
-                drop.parent.rmdir()
-            except OSError:
-                pass
-            usr_changed = True
-            if Path(f"{rt}/bus").exists():
-                _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
-    if usr_changed and Path(f"{rt}/bus").exists():
-        _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "daemon-reload"])
+    usr_ctl = [*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user"] if Path(f"{rt}/bus").exists() else None
+
+    def _apply_group(units: tuple[str, ...], base: Path, ctl: list[str] | None, own: tuple[int, int] | None) -> None:
+        changed = False
+        for unit in units:
+            drop = base / f"{unit}.d" / "optml-zen4c.conf"
+            if enabled and z4c_c:
+                if _read(drop) != want.strip():
+                    drop.parent.mkdir(parents=True, exist_ok=True)
+                    drop.write_text(want, "utf-8")
+                    if own:
+                        for p in (home / ".config", home / ".config/systemd", base, drop.parent, drop):
+                            if p.exists():
+                                os.chown(p, own[0], own[1])
+                    changed = True
+                    if ctl:
+                        _run_q([*ctl, "set-property", "--runtime", unit, f"AllowedCPUs={target}"])
+            elif drop.exists():
+                drop.unlink(missing_ok=True)
+                try:
+                    drop.parent.rmdir()
+                except OSError:
+                    pass
+                changed = True
+                if ctl:
+                    _run_q([*ctl, "set-property", "--runtime", unit, f"AllowedCPUs={target}"])
+        if changed and ctl:
+            _run_q([*ctl, "daemon-reload"])
+
+    _apply_group(BG_SYS_UNITS, Path("/etc/systemd/system"), ["systemctl"], None)
+    _apply_group(BG_USR_UNITS, home / ".config/systemd/user", usr_ctl, (uid, gid))
+
+
+_SCX_SLICE_OK: bool | None = None
+
+
+def _scx_supports_slice() -> bool:
+    global _SCX_SLICE_OK
+    if _SCX_SLICE_OK is None:
+        try:
+            out = subprocess.run(["/usr/bin/scx_lavd", "--help"], capture_output=True, text=True, timeout=2.0).stdout
+            _SCX_SLICE_OK = "--slice-max-us" in out and "--pinned-slice-us" in out
+        except Exception:
+            _SCX_SLICE_OK = False
+    return _SCX_SLICE_OK
 
 
 def _pcie_mrrs(pci_dir: Path, target_code: int | None = None) -> int | None:
@@ -1041,39 +1065,19 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
         if (rsp := _smu_req(MP1_BOX, op, val)) != 1:
             warnings.append(f"CPU SMU {lbl}=0x{rsp:02x}")
 
-    if (bp := Path("/sys/devices/system/cpu/cpufreq/boost")).exists() and _read(bp) != (wb := "1" if cfg["cpu.boost"] else "0"):
-        try:
-            _write(bp, wb)
-        except OSError:
-            pass
-    if (de := Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp")).exists() and _read(de) != (wd := "enabled" if cfg["cpu.epp"] == "dynamic" else "disabled"):
-        try:
-            _write(de, wd)
-        except OSError:
-            pass
+    _write_if(Path("/sys/devices/system/cpu/cpufreq/boost"), "1" if cfg["cpu.boost"] else "0")
+    _write_if(Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp"), "enabled" if cfg["cpu.epp"] == "dynamic" else "disabled")
 
     all_c, z4_c, z4c_c = _hybrid_cpus()
     want_c3_dis = "1" if cfg["cpu.disable_c3"] else "0"
     for cid in sorted(all_c):
         cf = Path(f"/sys/devices/system/cpu/cpu{cid}/cpufreq")
-        if cfg["cpu.epp"] != "dynamic" and (ep := cf / "energy_performance_preference").exists() and _read(ep) != cfg["cpu.epp"]:
-            try:
-                _write(ep, cfg["cpu.epp"])
-            except OSError:
-                pass
-        if (mf := cf / "scaling_max_freq").exists():
-            want_khz = str(cfg["cpu.zen4_max_khz"] if cid in z4_c else cfg["cpu.zen4c_max_khz"])
-            if _read(mf) != want_khz:
-                try:
-                    _write(mf, want_khz)
-                except OSError:
-                    pass
+        if cfg["cpu.epp"] != "dynamic":
+            _write_if(cf / "energy_performance_preference", cfg["cpu.epp"])
+        _write_if(cf / "scaling_max_freq", str(cfg["cpu.zen4_max_khz"] if cid in z4_c else cfg["cpu.zen4c_max_khz"]))
         c3_dir = Path(f"/sys/devices/system/cpu/cpu{cid}/cpuidle/state3")
-        if (c3_dis := c3_dir / "disable").exists() and _read(c3_dir / "name") == "C3" and _read(c3_dis) != want_c3_dis:
-            try:
-                _write(c3_dis, want_c3_dis)
-            except OSError:
-                pass
+        if _read(c3_dir / "name") == "C3":
+            _write_if(c3_dir / "disable", want_c3_dis)
 
     _sync_bg_cpuset(bool(cfg["cpu.hybrid_pin_background"]), all_c, z4c_c)
     _pin_bg_procs(z4c_c if (cfg["cpu.hybrid_pin_background"] and z4c_c) else all_c)
@@ -1082,11 +1086,7 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
     for ln in _read(Path("/proc/interrupts")).splitlines():
         pts = ln.split()
         if len(pts) >= 2 and pts[0].endswith(":") and pts[0][:-1].isdigit() and pts[-1].startswith(("xhci_hcd", "amdgpu", "nvme0q0", "enp", "eth", "wlan", "mt79", "rtw", "ath", "iwl")):
-            if (ap := Path(f"/proc/irq/{pts[0][:-1]}/smp_affinity_list")).exists():
-                try:
-                    _write(ap, irq_s)
-                except OSError:
-                    pass
+            _write_if(Path(f"/proc/irq/{pts[0][:-1]}/smp_affinity_list"), irq_s)
 
     scx, scx_conf = cfg["cpu.scx_scheduler"], Path("/etc/systemd/system/scx.service.d/optml.conf")
     if Path("/usr/bin/scx_lavd").exists():
@@ -1096,7 +1096,7 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
                 scx_conf.unlink(missing_ok=True)
                 _run_q(["systemctl", "daemon-reload"])
         else:
-            scx_flags = f"--{scx} --slice-max-us 2000 --pinned-slice-us 2000" if cfg["cpu.scx_low_latency"] else f"--{scx}"
+            scx_flags = f"--{scx} --slice-max-us 2000 --pinned-slice-us 2000" if (cfg["cpu.scx_low_latency"] and _scx_supports_slice()) else f"--{scx}"
             want_scx = f'[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nEnvironment="SCX_FLAGS_OVERRIDE={scx_flags}"\n'
             if _read(scx_conf) != want_scx.strip() or _run_q(["systemctl", "is-active", "--quiet", "scx.service"]) != 0:
                 scx_conf.parent.mkdir(parents=True, exist_ok=True)
@@ -1105,17 +1105,10 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
                 _run_q(["systemctl", "reset-failed", "scx.service"])
                 _run_q(["systemctl", "restart", "--no-block", "scx.service"])
 
-    for h in glob.glob("/sys/class/hwmon/hwmon*"):
-        hp = Path(h)
-        if _read(hp / "name") == "steamdeck_hwmon" and (hp / "fan1_target").exists():
-            if _run_q(["systemctl", "is-active", "--quiet", "jupiter-fan-control.service"]) != 0:
-                if _read(hp / "fan1_target", "0") not in ("0", ""):
-                    try:
-                        _write(hp / "fan1_target", "0")
-                    except OSError:
-                        pass
-                _run_q(["systemctl", "start", "jupiter-fan-control.service"])
-            break
+    if (sd_hw := _hwmon_by_name("steamdeck_hwmon")) and (sd_hw / "fan1_target").exists():
+        if _run_q(["systemctl", "is-active", "--quiet", "jupiter-fan-control.service"]) != 0:
+            _write_if(sd_hw / "fan1_target", "0")
+            _run_q(["systemctl", "start", "jupiter-fan-control.service"])
 
     mrrs_code = 5 if cfg["sys.pcie_mrrs_4096"] else 2
     for lbl, pdev in _pcie_mrrs_targets(gdev):
@@ -1123,22 +1116,11 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
             warnings.append(f"PCIe MRRS ({lbl}): unable to update")
 
     for bp2, key in ((Path("/sys/module/pcie_aspm/parameters/policy"), "sys.pcie_aspm"), (Path("/sys/kernel/mm/transparent_hugepage/enabled"), "sys.thp")):
-        if bp2.exists() and f"[{cfg[key]}]" not in _read(bp2):
-            try:
-                _write(bp2, cfg[key])
-            except OSError as exc:
-                warnings.append(f"{bp2.name}: {exc}")
+        _write_if(bp2, cfg[key], bracketed=True)
 
     ml = bool(cfg["sys.mem_latency_tune"])
-    for bp3, want_tok in (
-        (Path("/sys/kernel/mm/transparent_hugepage/defrag"), "never" if ml else "madvise"),
-        (Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled"), "within_size" if ml else "advise"),
-    ):
-        if bp3.exists() and f"[{want_tok}]" not in _read(bp3):
-            try:
-                _write(bp3, want_tok)
-            except OSError:
-                pass
+    _write_if(Path("/sys/kernel/mm/transparent_hugepage/defrag"), "never" if ml else "madvise", bracketed=True)
+    _write_if(Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled"), "within_size" if ml else "advise", bracketed=True)
 
     for sp, sv in (
         (Path("/proc/sys/vm/swappiness"), str(cfg["sys.swappiness"])),
@@ -1154,63 +1136,29 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
         (Path("/proc/sys/vm/vfs_cache_pressure"), "50" if ml else "100"),
         (Path("/proc/sys/kernel/timer_migration"), "0" if ml else "1"),
     ):
-        if sp.exists() and _read(sp) != sv:
-            try:
-                _write(sp, sv)
-            except OSError:
-                pass
+        _write_if(sp, sv)
 
     if ml:
-        for p, v in ((Path("/proc/sys/vm/dirty_background_bytes"), "67108864"), (Path("/proc/sys/vm/dirty_bytes"), "268435456")):
-            if p.exists() and _read(p) != v:
-                try:
-                    _write(p, v)
-                except OSError:
-                    pass
+        _write_if(Path("/proc/sys/vm/dirty_background_bytes"), "67108864")
+        _write_if(Path("/proc/sys/vm/dirty_bytes"), "268435456")
     elif _read(Path("/proc/sys/vm/dirty_bytes"), "0") != "0":
-        for p, v in ((Path("/proc/sys/vm/dirty_background_ratio"), "10"), (Path("/proc/sys/vm/dirty_ratio"), "20")):
-            if p.exists():
-                try:
-                    _write(p, v)
-                except OSError:
-                    pass
+        _write_if(Path("/proc/sys/vm/dirty_background_ratio"), "10")
+        _write_if(Path("/proc/sys/vm/dirty_ratio"), "20")
 
     if cfg["sys.net_bbr"]:
         if "bbr" not in _read(Path("/proc/sys/net/ipv4/tcp_available_congestion_control")):
             _run_q(["modprobe", "tcp_bbr"])
         _run_q(["modprobe", "sch_fq"])
-        for np, nv in ((Path("/proc/sys/net/core/default_qdisc"), "fq"), (Path("/proc/sys/net/ipv4/tcp_congestion_control"), "bbr")):
-            if np.exists() and _read(np) != nv:
-                try:
-                    _write(np, nv)
-                except OSError:
-                    pass
-    else:
-        for np, nv in ((Path("/proc/sys/net/core/default_qdisc"), "fq_codel"), (Path("/proc/sys/net/ipv4/tcp_congestion_control"), "cubic")):
-            if np.exists() and _read(np) != nv:
-                try:
-                    _write(np, nv)
-                except OSError:
-                    pass
+    _write_if(Path("/proc/sys/net/core/default_qdisc"), "fq" if cfg["sys.net_bbr"] else "fq_codel")
+    _write_if(Path("/proc/sys/net/ipv4/tcp_congestion_control"), "bbr" if cfg["sys.net_bbr"] else "cubic")
 
     nv_ll = bool(cfg["ssd.nvme_low_latency"])
     for nqos in sorted(glob.glob("/sys/class/nvme/nvme*/power/pm_qos_latency_tolerance_us")):
-        p = Path(nqos)
-        want_q = "0" if nv_ll else "100000"
-        if _read(p) != want_q:
-            try:
-                _write(p, want_q)
-            except OSError:
-                pass
+        _write_if(Path(nqos), "0" if nv_ll else "100000")
     for nq in sorted(glob.glob("/sys/block/nvme*n*/queue")):
         qd = Path(nq)
         for fn, val in (("rq_affinity", "2" if nv_ll else "1"), ("wbt_lat_usec", "0" if nv_ll else "2000"), ("read_ahead_kb", "256" if nv_ll else "128")):
-            fp = qd / fn
-            if fp.exists() and _read(fp) != val:
-                try:
-                    _write(fp, val)
-                except OSError:
-                    pass
+            _write_if(qd / fn, val)
 
     if cfg["sys.trim_bg_services"]:
         stopped = set(json.loads(_read(TRIM_STATE, "[]"))) if TRIM_STATE.is_file() else set()
@@ -1331,11 +1279,20 @@ def factory_reset_guard() -> None:
                 _run_q(["umount", str(mnt)])
         shutil.rmtree(mnt, ignore_errors=True)
     if pending:
+        BOOT_FLAGS_PATH.unlink(missing_ok=True)
         _strip_grub_tokens(Path("/etc/default/grub"), [v[1] for v in BOOT_FLAGS.values()])
         scrub_efi_grub_slots()
 
 
-def set_boot_flag(flag_key: str, enable: bool) -> None:
+def _load_saved_boot_flags() -> dict[str, bool]:
+    try:
+        d = json.loads(_read(BOOT_FLAGS_PATH, "{}"))
+        return {k: bool(v) for k, v in d.items() if k in BOOT_FLAGS and k != "hdmi-frl"} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def set_boot_flag(flag_key: str, enable: bool, persist_state: bool = True) -> None:
     if flag_key not in BOOT_FLAGS:
         raise ValueError(f"Unknown boot flag '{flag_key}'")
     if flag_key == "hdmi-frl" and enable:
@@ -1346,14 +1303,38 @@ def set_boot_flag(flag_key: str, enable: bool) -> None:
         txt = gf.read_text("utf-8")
         cleaned = re.sub(pat, "", txt)
         if enable:
-            if token not in txt:
-                gf.write_text(cleaned.replace('GRUB_CMDLINE_LINUX_DEFAULT="', f'GRUB_CMDLINE_LINUX_DEFAULT="{token} ', 1), "utf-8")
+            if token not in txt or token not in _read(Path("/efi/EFI/steamos/grub.cfg")):
+                if token not in txt:
+                    gf.write_text(cleaned.replace('GRUB_CMDLINE_LINUX_DEFAULT="', f'GRUB_CMDLINE_LINUX_DEFAULT="{token} ', 1), "utf-8")
                 subprocess.run(["update-grub"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             if cleaned != txt:
                 gf.write_text(cleaned, "utf-8")
                 subprocess.run(["update-grub"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             scrub_efi_grub_slots([pat])
+    if persist_state and flag_key != "hdmi-frl":
+        saved = _load_saved_boot_flags()
+        saved[flag_key] = bool(enable)
+        _atomic_json(BOOT_FLAGS_PATH, saved)
+
+
+def sync_boot_flags() -> None:
+    """Restore user-enabled boot flags into GRUB if a SteamOS A/B OS update switched to a fresh slot."""
+    try:
+        saved = _load_saved_boot_flags()
+        if not saved:
+            gtxt = _read(Path("/etc/default/grub"))
+            saved = {k: (BOOT_FLAGS[k][0] in gtxt) for k in ("overdrive", "mitigations", "srso") if BOOT_FLAGS[k][0] in gtxt}
+            if saved:
+                _atomic_json(BOOT_FLAGS_PATH, saved)
+            return
+        efi_txt = _read(Path("/efi/EFI/steamos/grub.cfg"))
+        grub_txt = _read(Path("/etc/default/grub"))
+        for k, en in saved.items():
+            if en and (BOOT_FLAGS[k][0] not in grub_txt or (efi_txt and BOOT_FLAGS[k][0] not in efi_txt)):
+                set_boot_flag(k, True, persist_state=False)
+    except Exception:
+        pass
 
 
 def get_boot_state(gdev: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1399,6 +1380,8 @@ def reset_all(reset_bootloader: bool = False) -> list[str]:
     apply_gamescope_live({})
     _atomic_json(CONFIG_PATH, cfg)
     pats = [v[1] for v in BOOT_FLAGS.values()] if reset_bootloader else [BOOT_FLAGS["hdmi-frl"][1]]
+    if reset_bootloader:
+        BOOT_FLAGS_PATH.unlink(missing_ok=True)
     if _strip_grub_tokens(Path("/etc/default/grub"), pats):
         _run_q(["update-grub"])
     scrub_efi_grub_slots(pats)
@@ -1553,10 +1536,11 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
         prof_ok = real_w == cfg["gpu.power_cap_w"] and bool(re.search(rf"\b{GPU_PROFILES[cfg['gpu.power_profile']]}\s+[A-Z0-9_]+\s*\*", _read(gdev / "pp_power_profile_mode")))
         hw.append({"label": "GPU Power & Profile", "status": "active" if prof_ok else "inactive", "detail": f"{real_w} W TGP · {real_prof}"})
 
-    scx, scx_on = cfg["cpu.scx_scheduler"], _run_q(["pgrep", "-x", "scx_lavd"]) == 0
+    scx = cfg["cpu.scx_scheduler"]
+    scx_cmds = [_read(Path(p) / "cmdline").replace("\x00", " ") for p in glob.glob("/proc/[0-9]*") if _read(Path(p) / "comm") == "scx_lavd"]
+    scx_on, scx_2ms = bool(scx_cmds), any("slice-max-us" in c for c in scx_cmds)
     dyn_epp_on = _read(Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp")) == "enabled"
     real_epp = "dynamic" if dyn_epp_on else (_read(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or cfg["cpu.epp"])
-    scx_2ms = scx_on and any("slice-max-us" in _read(Path(p) / "cmdline").replace("\x00", " ") for p in glob.glob("/proc/[0-9]*") if _read(Path(p) / "comm") == "scx_lavd")
     if scx != "off" and not scx_on:
         hw.append({"label": "Hybrid Scheduler (scx_lavd)", "status": "inactive", "detail": f"'{scx}' selected, daemon not running."})
     elif scx != "off" or cfg["cpu.stapm_limit_w"] != 28 or cfg["cpu.epp"] != "balance_performance":
@@ -1880,6 +1864,8 @@ def ensure_decky_compat() -> None:
         major = int(m.group(1)) if m else 0
         if loader_bin.is_file() and os.access(loader_bin, os.X_OK):
             if (need_v4 and major >= 4) or (not need_v4 and 0 < major < 4):
+                if Path("/etc/systemd/system/plugin_loader.service").is_file() and _run_q(["systemctl", "is-active", "--quiet", "plugin_loader.service"]) != 0:
+                    _run_q(["systemctl", "enable", "--now", "plugin_loader.service"])
                 return
 
         url = (
@@ -1963,7 +1949,7 @@ def auto_update() -> bool:
             if dl.returncode != 0 or not tgz.is_file():
                 return False
             with tarfile.open(tgz, "r:gz") as tf:
-                tf.extractall(td)
+                _safe_extract(tf, td)
             roots = [p for p in Path(td).iterdir() if p.is_dir()]
             if not roots:
                 return False
@@ -2015,6 +2001,7 @@ if __name__ == "__main__":
             _, _, z4c_c = _hybrid_cpus()
             if z4c_c:
                 _pin_bg_procs(z4c_c)
+        sync_boot_flags()
         ensure_decky_compat()
     elif act == "auto-update":
         auto_update()
