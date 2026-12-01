@@ -16,7 +16,7 @@ MP1_BOX = (0x03B10528, 0x03B10578, 0x03B10998)
 HOOK_MARKER = "# OPTML_MANAGED_USER_SETTINGS = 1"
 
 GPU_PROFILES = {"default": 0, "3d_fullscreen": 1, "power_saving": 2, "video": 3, "vr": 4, "compute": 5, "custom": 6, "window_3d": 7}
-GPU_CUSTOM_ROWS = ("6 0 0 3 0 4 4 800 650", "6 1 0 2 0 1 1 0 0")
+GPU_CUSTOM_ROWS = ("6 0 0 3 0 1 4 0 650", "6 1 0 2 0 1 1 0 0")
 BG_PROCS = {
     "steamwebhelper", "PluginLoader", "pipewire", "pipewire-pulse", "wireplumber", "NetworkManager",
     "wpa_supplicant", "bluetoothd", "systemd-journald", "udisksd", "polkitd", "avahi-daemon",
@@ -956,7 +956,7 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
         cur_ptxt = _read(prof_p)
         is_active = bool(re.search(rf"\b{want_prof_id}\s+[A-Z0-9_]+\s*\*", cur_ptxt))
         if cfg["gpu.power_profile"] == "custom":
-            custom_ok = is_active and "800" in cur_ptxt and bool(re.search(r"Fclk_IdleHystLimit(?:\s+\d+){6}\s+2\b", cur_ptxt))
+            custom_ok = is_active and bool(re.search(r"Gfx_IdleHystLimit(?:\s+\d+){6}\s+3\b", cur_ptxt)) and bool(re.search(r"Fclk_IdleHystLimit(?:\s+\d+){6}\s+2\b", cur_ptxt))
             if not custom_ok:
                 try:
                     for row in GPU_CUSTOM_ROWS:
