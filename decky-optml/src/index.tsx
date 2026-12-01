@@ -22,7 +22,7 @@ type ConfigMap = Record<string, any>;
 type Opt = [data: string, label: string, hint: string];
 
 interface UserPreset { id: string; name: string; config: ConfigMap; }
-interface DiagItem { label: string; status: "active" | "standby" | "inactive" | "na" | "off"; detail: string; }
+interface DiagItem { label: string; status: "active" | "standby" | "inactive" | "na" | "tip" | "off"; detail: string; }
 interface FullState {
   config: ConfigMap;
   active_config: ConfigMap;
@@ -55,13 +55,27 @@ interface FullState {
     gamescope_filter?: string;
     gamescope_sharpness?: number | null;
     gamescope_fsr_feedback?: number | null;
+    hw_telemetry?: {
+      gpu_sclk_mhz?: number;
+      gpu_mclk_mhz?: number;
+      gpu_vddgfx_mv?: number;
+      gpu_power_w?: number;
+      gpu_edge_c?: number;
+      gpu_hotspot_c?: number;
+      gpu_mem_c?: number;
+      cpu_temp_c?: number;
+    };
     hardware_items: DiagItem[];
     game_items: DiagItem[];
+    recommendations?: DiagItem[];
   };
   boot?: {
     srso_off_active: boolean;
     grub_srso_off: boolean;
     reboot_required_for_srso: boolean;
+    mitigations_off_active?: boolean;
+    grub_mitigations_off?: boolean;
+    reboot_required_for_mitigations?: boolean;
     hdmi_frl_active?: boolean;
     grub_hdmi_frl?: boolean;
     reboot_required_for_hdmi_frl?: boolean;
@@ -121,8 +135,9 @@ const OPTS: Record<string, Opt[]> = {
   ],
   gpuProf: [
     ["default", "Default", "Factory clock hysteresis."],
-    ["3d_fullscreen", "3D Fullscreen (Gaming)", "Keeps GPU & Infinity Cache clocks ready between frames."],
-    ["vr", "VR (Low Latency)", "Fastest clock ramp-up for strict frame deadlines."],
+    ["custom", "OPTML Custom (GFX + FCLK)", "Holds GFX & Infinity Cache FCLK steady across frames; keeps 2 W GFXOFF idle."],
+    ["3d_fullscreen", "3D Fullscreen (Gaming)", "Stock AMD gaming clock hysteresis."],
+    ["vr", "VR (Low Latency)", "1000 MHz min active clock for strict frame deadlines."],
     ["compute", "Compute (>=1000 MHz)", "Prevents clock drops during shader compilation."],
     ["window_3d", "Windowed 3D", "Balanced hysteresis for composited 3D."],
     ["power_saving", "Power Saving", "Suppresses boost spikes to save watts in light games."],
@@ -368,6 +383,7 @@ function DiagCard({ item, stockLabel = "OFF" }: { item: DiagItem; stockLabel?: s
     inactive: ["#fbbf24", "⚠ NOT ACTIVE", "rgba(251,191,36,.4)", "rgba(251,191,36,.09)"],
     standby: ["#93c5fd", "◷ ARMED", "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"],
     na: ["rgba(148,163,184,.9)", "— N/A", "rgba(255,255,255,.12)", "rgba(255,255,255,.03)"],
+    tip: ["#38bdf8", "💡 TIP", "rgba(56,189,248,.35)", "rgba(56,189,248,.07)"],
     off: ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"],
   }[item.status] ?? ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"];
   return (
@@ -748,8 +764,9 @@ function OptmlPanel() {
 
           <Accordion title="CPU & Hybrid Zen 4 / 4c" count={modCount("cpu.")} defaultOpen={false}>
             <SelectRow label="Hybrid Scheduler (scx_lavd)" opts={OPTS.scx} value={draft["cpu.scx_scheduler"] ?? "off"} onSelect={(v) => setField("cpu.scx_scheduler", v)} />
-            <ToggleRow label="Pin Background to Zen 4c" desc="Keeps Steam UI, audio & daemons off 4.86 GHz Zen 4 cores." checked={Boolean(draft["cpu.hybrid_pin_background"])} onChange={(v) => setField("cpu.hybrid_pin_background", v)} />
+            <ToggleRow label="Pin Background to Zen 4c" desc="Kernel cgroup v2 AllowedCPUs + steamwebhelper pinned off 4.86 GHz Zen 4." checked={Boolean(draft["cpu.hybrid_pin_background"])} onChange={(v) => setField("cpu.hybrid_pin_background", v)} />
             <ToggleRow label="Offload I/O IRQs to Zen 4c" desc="Routes USB, network & GPU interrupts to Zen 4c cores." checked={Boolean(draft["cpu.irq_pin_zen4c"])} onChange={(v) => setField("cpu.irq_pin_zen4c", v)} />
+            <ToggleRow label="Disable Deep C3 Sleep" desc="Eliminates 350 µs C3 wake jitter (keeps C1/C2 1–18 µs; ~1–2 W idle)." checked={Boolean(draft["cpu.disable_c3"])} onChange={(v) => setField("cpu.disable_c3", v)} />
             <SelectRow label="Energy Pref (EPP)" opts={OPTS.epp} value={draft["cpu.epp"] ?? "balance_performance"} onSelect={(v) => setField("cpu.epp", v)} />
             <SliderRow label="STAPM Sustained" desc="Stock 28 W (Max 30 W; 18–22 W quiet eco)." value={Number(draft["cpu.stapm_limit_w"] ?? 28)} min={10} max={30} step={1} suffix=" W" reset={28} onChange={(v) => setField("cpu.stapm_limit_w", v)} />
             <SliderRow label="Slow PPT Boost" desc="Medium boost budget (Stock 41 W, Max 43 W)." value={Number(draft["cpu.slow_limit_w"] ?? 41)} min={10} max={43} step={1} suffix=" W" reset={41} onChange={(v) => setField("cpu.slow_limit_w", v)} />
@@ -782,7 +799,7 @@ function OptmlPanel() {
             <ToggleRow label="Split-Lock Mitigation" desc="Keep OFF so unaligned game instructions aren't throttled." checked={Number(draft["sys.split_lock_mitigate"] ?? 0) === 1} onChange={(v) => setField("sys.split_lock_mitigate", v ? 1 : 0)} />
           </Accordion>
 
-          <Accordion title="Bootloader [Reboot Req.]" count={(g.grub_od_enabled ? 1 : 0) + (b.grub_srso_off ? 1 : 0)} defaultOpen={false}>
+          <Accordion title="Bootloader [Reboot Req.]" count={(g.grub_od_enabled ? 1 : 0) + (b.grub_srso_off ? 1 : 0) + (b.grub_mitigations_off ? 1 : 0)} defaultOpen={false}>
             <ToggleRow label="GPU OverDrive Unlock" desc={`Unlocks UV/clock sliders via ppfeaturemask (${g.ppfeaturemask}).`} checked={g.grub_od_enabled} onChange={(en) => runAction(() => setBootFlagRpc("overdrive", en), false, "GRUB Updated", "Reboot once to apply.")} />
             {(b.hdmi_frl_active || b.grub_hdmi_frl) && (
               <PanelSectionRow>
@@ -791,8 +808,9 @@ function OptmlPanel() {
                 </ButtonItem>
               </PanelSectionRow>
             )}
-            <ToggleRow label="Zen 4 SRSO Bypass" desc={`Bypasses Safe-RET overhead (+2–6% CPU draw-call speed; ${b.srso_off_active ? "Active" : "Safe RET"}).`} checked={b.grub_srso_off} onChange={(en) => runAction(() => setBootFlagRpc("srso", en), false, "GRUB Updated", "Reboot once to apply.")} />
-            {(g.reboot_required_for_od || b.reboot_required_for_hdmi_frl || b.reboot_required_for_srso) && (
+            <ToggleRow label="Disable All CPU Mitigations" desc={`mitigations=off: disables STIBP/IBPB/SRSO/VMSCAPE (+2–6% free CPU perf/watt, dedicated gaming console; ${b.mitigations_off_active ? "Active" : "Stock"}).`} checked={Boolean(b.grub_mitigations_off)} onChange={(en) => runAction(() => setBootFlagRpc("mitigations", en), false, "GRUB Updated", "Reboot once to apply.")} />
+            <ToggleRow label="Zen 4 SRSO Bypass Only" desc={`Bypasses Safe-RET overhead only (superseded if Mitigations OFF is enabled; ${b.srso_off_active ? "Active" : "Safe RET"}).`} checked={b.grub_srso_off} onChange={(en) => runAction(() => setBootFlagRpc("srso", en), false, "GRUB Updated", "Reboot once to apply.")} />
+            {(g.reboot_required_for_od || b.reboot_required_for_hdmi_frl || b.reboot_required_for_srso || b.reboot_required_for_mitigations) && (
               <PanelSectionRow><ButtonItem layout="below" onClick={() => rebootRpc()}>Reboot Now</ButtonItem></PanelSectionRow>
             )}
           </Accordion>
@@ -913,8 +931,27 @@ function OptmlPanel() {
                 )}
               </div>
             </PanelSectionRow>
+            {diag.hw_telemetry && (diag.hw_telemetry.gpu_power_w !== undefined || diag.hw_telemetry.gpu_edge_c !== undefined) && (
+              <PanelSectionRow>
+                <div style={{ background: "rgba(255,255,255,.04)", border: "1px solid rgba(255,255,255,.12)", borderRadius: 6, padding: "6px 9px", fontSize: 10.5, lineHeight: 1.45, width: "100%", boxSizing: "border-box" }}>
+                  <div style={{ fontWeight: 700, color: "#93c5fd", marginBottom: 2 }}>Silicon Snapshot (On-Demand · 0% Polling)</div>
+                  <div>
+                    GPU: <b>{diag.hw_telemetry.gpu_sclk_mhz ?? 0} MHz</b> · VRAM: <b>{diag.hw_telemetry.gpu_mclk_mhz ?? 0} MHz</b> · {diag.hw_telemetry.gpu_vddgfx_mv ?? 0} mV · <b>{diag.hw_telemetry.gpu_power_w ?? 0} W</b>
+                  </div>
+                  <div>
+                    Temps: Edge <b>{diag.hw_telemetry.gpu_edge_c ?? "?"}°C</b> · Hotspot <b>{diag.hw_telemetry.gpu_hotspot_c ?? "?"}°C</b> · VRAM <b>{diag.hw_telemetry.gpu_mem_c ?? "?"}°C</b>{diag.hw_telemetry.cpu_temp_c !== undefined ? <> · CPU <b>{diag.hw_telemetry.cpu_temp_c}°C</b></> : null}
+                  </div>
+                </div>
+              </PanelSectionRow>
+            )}
             <PanelSectionRow><ButtonItem layout="below" onClick={() => refresh(false)}>Refresh Status</ButtonItem></PanelSectionRow>
           </PanelSection>
+
+          {(diag.recommendations?.length ?? 0) > 0 && (
+            <PanelSection title={`Optimization Tips (${diag.recommendations!.length})`}>
+              {diag.recommendations!.map((it, i) => <DiagCard key={i} item={it} />)}
+            </PanelSection>
+          )}
 
           {diag.game_items.length > 0 && (
             <PanelSection title="Active Game & Proton Hooks">

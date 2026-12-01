@@ -15,15 +15,22 @@ TRIM_SERVICES = ("gpu-trace.service", "steamos-log-submitter.service", "steamos-
 MP1_BOX = (0x03B10528, 0x03B10578, 0x03B10998)
 HOOK_MARKER = "# OPTML_MANAGED_USER_SETTINGS = 1"
 
-GPU_PROFILES = {"default": 0, "3d_fullscreen": 1, "power_saving": 2, "video": 3, "vr": 4, "compute": 5, "window_3d": 7}
+GPU_PROFILES = {"default": 0, "3d_fullscreen": 1, "power_saving": 2, "video": 3, "vr": 4, "compute": 5, "custom": 6, "window_3d": 7}
+GPU_CUSTOM_ROWS = ("6 0 0 3 0 4 4 800 650", "6 1 0 2 0 1 1 0 0")
 BG_PROCS = {
     "steamwebhelper", "PluginLoader", "pipewire", "pipewire-pulse", "wireplumber", "NetworkManager",
     "wpa_supplicant", "bluetoothd", "systemd-journald", "udisksd", "polkitd", "avahi-daemon",
     "sshd", "gpu-trace", "cupsd", "fwupd", "steamos-log-submitter", "dmemcg-booster",
 }
+BG_SYS_UNITS = (
+    "plugin_loader.service", "NetworkManager.service", "bluetooth.service",
+    "systemd-journald.service", "avahi-daemon.service", "sshd.service", "udisks2.service", "polkit.service",
+)
+BG_USR_UNITS = ("pipewire.service", "pipewire-pulse.service", "wireplumber.service")
 BOOT_FLAGS = {
     "overdrive": ("amdgpu.ppfeaturemask=0xfff7ffff", r"\s*amdgpu\.ppfeaturemask=0x[0-9a-fA-F]+"),
     "srso": ("spec_rstack_overflow=off", r"\s*spec_rstack_overflow=\S+"),
+    "mitigations": ("mitigations=off", r"\s*mitigations=\S+"),
     "hdmi-frl": ("amdgpu.dcfeaturemask=0x402", r"\s*amdgpu\.dcfeaturemask=(?:0x[0-9a-fA-F]+|\d+)"),
 }
 
@@ -51,6 +58,7 @@ SCHEMA: dict[str, tuple[str, Any, Any]] = {
     "cpu.zen4c_max_khz": ("int", 4863535, (421838, 4863535)),
     "cpu.hybrid_pin_background": ("bool", False, None),
     "cpu.irq_pin_zen4c": ("bool", False, None),
+    "cpu.disable_c3": ("bool", False, None),
     "sys.pcie_aspm": ("enum", "default", ("default", "performance", "powersave", "powersupersave")),
     "sys.nmi_watchdog": ("int", 1, (0, 1)),
     "sys.thp": ("enum", "always", ("always", "madvise", "never")),
@@ -782,6 +790,18 @@ def _hybrid_cpus() -> tuple[set[int], set[int], set[int]]:
     return all_c, all_c - z4c, z4c
 
 
+def _hwmon_by_name(name: str) -> Path | None:
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        hp = Path(h)
+        if _read(hp / "name") == name:
+            return hp
+    return None
+
+
+def _gpu_hwmon(gdev: Path) -> Path | None:
+    return Path(ghw_l[0]) if (ghw_l := sorted(glob.glob(str(gdev / "hwmon/hwmon*")))) else None
+
+
 def _read_gpu_od(gdev: Path) -> dict[str, int | None]:
     txt = _read(gdev / "pp_od_clk_voltage")
     out: dict[str, int | None] = {"sclk_min": None, "sclk_max": None, "mclk_max": None, "vddgfx_offset_mv": None}
@@ -802,14 +822,104 @@ def _read_gpu_od(gdev: Path) -> dict[str, int | None]:
 
 def _read_gpu_profile(gdev: Path) -> str:
     txt = _read(gdev / "pp_power_profile_mode")
-    if m := re.search(r"\b\d+\s+([A-Z0-9_]+)\*", txt):
+    if m := re.search(r"\b\d+\s+([A-Z0-9_]+)\s*\*", txt):
         return m.group(1)
     return ""
 
 
+def _read_hw_telemetry(gdev: Path) -> dict[str, Any]:
+    """Instant, zero-polling on-demand sensor snapshot from amdgpu hwmon & k10temp."""
+    t: dict[str, Any] = {}
+    if ghw := _gpu_hwmon(gdev):
+        def _ri(fn: str) -> int | None:
+            s = _read(ghw / fn)
+            return int(s) if s.lstrip("-").isdigit() else None
+        if (v := _ri("freq1_input")) is not None: t["gpu_sclk_mhz"] = v // 1_000_000
+        if (v := _ri("freq2_input")) is not None: t["gpu_mclk_mhz"] = v // 1_000_000
+        if (v := _ri("in0_input")) is not None: t["gpu_vddgfx_mv"] = v
+        if (v := _ri("power1_average")) is not None: t["gpu_power_w"] = round(v / 1_000_000.0, 1)
+        if (v := _ri("temp1_input")) is not None: t["gpu_edge_c"] = v // 1000
+        if (v := _ri("temp2_input")) is not None: t["gpu_hotspot_c"] = v // 1000
+        if (v := _ri("temp3_input")) is not None: t["gpu_mem_c"] = v // 1000
+    if k10 := _hwmon_by_name("k10temp"):
+        if (s := _read(k10 / "temp1_input")).lstrip("-").isdigit():
+            t["cpu_temp_c"] = int(s) // 1000
+    return t
+
+
+def _pin_bg_procs(aff: set[int]) -> int:
+    """Pin all matching background processes (incl. steamwebhelper threads) to aff; returns updated thread count."""
+    pinned = 0
+    for proc in glob.glob("/proc/[0-9]*"):
+        if _read(Path(proc) / "comm") in BG_PROCS:
+            for td in glob.glob(f"{proc}/task/[0-9]*"):
+                tid = int(Path(td).name)
+                try:
+                    if os.sched_getaffinity(tid) != aff:
+                        os.sched_setaffinity(tid, aff)
+                        pinned += 1
+                except OSError:
+                    pass
+    return pinned
+
+
+def _sync_bg_cpuset(enabled: bool, all_c: set[int], z4c_c: set[int]) -> None:
+    """Kernel-enforced systemd cgroup v2 AllowedCPUs drop-ins for background services (zero polling overhead)."""
+    target_list = ",".join(str(c) for c in sorted(z4c_c if (enabled and z4c_c) else all_c))
+    want = f"[Service]\nAllowedCPUs={target_list}\n"
+    sys_changed, usr_changed = False, False
+
+    for unit in BG_SYS_UNITS:
+        drop = Path(f"/etc/systemd/system/{unit}.d/optml-zen4c.conf")
+        if enabled and z4c_c:
+            if _read(drop) != want.strip():
+                drop.parent.mkdir(parents=True, exist_ok=True)
+                drop.write_text(want, "utf-8")
+                sys_changed = True
+                _run_q(["systemctl", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
+        elif drop.exists():
+            drop.unlink(missing_ok=True)
+            try:
+                drop.parent.rmdir()
+            except OSError:
+                pass
+            sys_changed = True
+            _run_q(["systemctl", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
+    if sys_changed:
+        _run_q(["systemctl", "daemon-reload"])
+
+    uid, gid, home = _deck_user()
+    udir = home / ".config" / "systemd" / "user"
+    rt = f"/run/user/{uid}"
+    for unit in BG_USR_UNITS:
+        drop = udir / f"{unit}.d" / "optml-zen4c.conf"
+        if enabled and z4c_c:
+            if _read(drop) != want.strip():
+                drop.parent.mkdir(parents=True, exist_ok=True)
+                for p in (home / ".config", home / ".config/systemd", udir, drop.parent):
+                    if p.exists():
+                        os.chown(p, uid, gid)
+                drop.write_text(want, "utf-8")
+                os.chown(drop, uid, gid)
+                usr_changed = True
+                if Path(f"{rt}/bus").exists():
+                    _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
+        elif drop.exists():
+            drop.unlink(missing_ok=True)
+            try:
+                drop.parent.rmdir()
+            except OSError:
+                pass
+            usr_changed = True
+            if Path(f"{rt}/bus").exists():
+                _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "set-property", "--runtime", unit, f"AllowedCPUs={target_list}"])
+    if usr_changed and Path(f"{rt}/bus").exists():
+        _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "daemon-reload"])
+
+
 def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]:
     warnings, cfg, gdev = [], normalize_config(cfg), _gpu_dev()
-    ghw = Path(ghw_l[0]) if (ghw_l := glob.glob(str(gdev / "hwmon/hwmon*"))) else None
+    ghw = _gpu_hwmon(gdev)
 
     od_file = gdev / "pp_od_clk_voltage"
     stock_od = cfg["gpu.vddgfx_offset_mv"] == 0 and cfg["gpu.sclk_min_mhz"] == 255 and cfg["gpu.sclk_max_mhz"] == 2450 and cfg["gpu.mclk_max_mhz"] == 1125
@@ -842,11 +952,22 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
             warnings.append(f"power1_cap: {exc}")
     prof_p = gdev / "pp_power_profile_mode"
     want_prof_id = GPU_PROFILES[cfg["gpu.power_profile"]]
-    if prof_p.exists() and not re.search(rf"\b{want_prof_id}\s+[A-Z0-9_]+\*", _read(prof_p)):
-        try:
-            _write(prof_p, str(want_prof_id))
-        except OSError as exc:
-            warnings.append(f"pp_power_profile_mode: {exc}")
+    if prof_p.exists():
+        cur_ptxt = _read(prof_p)
+        is_active = bool(re.search(rf"\b{want_prof_id}\s+[A-Z0-9_]+\s*\*", cur_ptxt))
+        if cfg["gpu.power_profile"] == "custom":
+            custom_ok = is_active and "800" in cur_ptxt and bool(re.search(r"Fclk_IdleHystLimit(?:\s+\d+){6}\s+2\b", cur_ptxt))
+            if not custom_ok:
+                try:
+                    for row in GPU_CUSTOM_ROWS:
+                        _write(prof_p, row)
+                except OSError as exc:
+                    warnings.append(f"pp_power_profile_mode (custom): {exc}")
+        elif not is_active:
+            try:
+                _write(prof_p, str(want_prof_id))
+            except OSError as exc:
+                warnings.append(f"pp_power_profile_mode: {exc}")
     dpm_p = gdev / "power_dpm_force_performance_level"
     if dpm_p.exists() and _read(dpm_p) != cfg["gpu.dpm_level"]:
         try:
@@ -863,9 +984,9 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
         if (rsp := _smu_req(MP1_BOX, op, val)) != 1:
             warnings.append(f"CPU SMU {lbl}=0x{rsp:02x}")
 
-    if (bp := Path("/sys/devices/system/cpu/cpufreq/boost")).exists():
+    if (bp := Path("/sys/devices/system/cpu/cpufreq/boost")).exists() and _read(bp) != (wb := "1" if cfg["cpu.boost"] else "0"):
         try:
-            _write(bp, "1" if cfg["cpu.boost"] else "0")
+            _write(bp, wb)
         except OSError:
             pass
     if (de := Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp")).exists() and _read(de) != (wd := "enabled" if cfg["cpu.epp"] == "dynamic" else "disabled"):
@@ -875,27 +996,30 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
             pass
 
     all_c, z4_c, z4c_c = _hybrid_cpus()
+    want_c3_dis = "1" if cfg["cpu.disable_c3"] else "0"
     for cid in sorted(all_c):
         cf = Path(f"/sys/devices/system/cpu/cpu{cid}/cpufreq")
-        if cfg["cpu.epp"] != "dynamic" and (cf / "energy_performance_preference").exists():
+        if cfg["cpu.epp"] != "dynamic" and (ep := cf / "energy_performance_preference").exists() and _read(ep) != cfg["cpu.epp"]:
             try:
-                _write(cf / "energy_performance_preference", cfg["cpu.epp"])
+                _write(ep, cfg["cpu.epp"])
             except OSError:
                 pass
-        if (cf / "scaling_max_freq").exists():
+        if (mf := cf / "scaling_max_freq").exists():
+            want_khz = str(cfg["cpu.zen4_max_khz"] if cid in z4_c else cfg["cpu.zen4c_max_khz"])
+            if _read(mf) != want_khz:
+                try:
+                    _write(mf, want_khz)
+                except OSError:
+                    pass
+        c3_dir = Path(f"/sys/devices/system/cpu/cpu{cid}/cpuidle/state3")
+        if (c3_dis := c3_dir / "disable").exists() and _read(c3_dir / "name") == "C3" and _read(c3_dis) != want_c3_dis:
             try:
-                _write(cf / "scaling_max_freq", str(cfg["cpu.zen4_max_khz"] if cid in z4_c else cfg["cpu.zen4c_max_khz"]))
+                _write(c3_dis, want_c3_dis)
             except OSError:
                 pass
 
-    aff = z4c_c if cfg["cpu.hybrid_pin_background"] else all_c
-    for proc in glob.glob("/proc/[0-9]*"):
-        if _read(Path(proc) / "comm") in BG_PROCS:
-            for td in glob.glob(f"{proc}/task/[0-9]*"):
-                try:
-                    os.sched_setaffinity(int(Path(td).name), aff)
-                except OSError:
-                    pass
+    _sync_bg_cpuset(bool(cfg["cpu.hybrid_pin_background"]), all_c, z4c_c)
+    _pin_bg_procs(z4c_c if (cfg["cpu.hybrid_pin_background"] and z4c_c) else all_c)
 
     irq_s = ",".join(str(c) for c in sorted(z4c_c if (cfg["cpu.irq_pin_zen4c"] and z4c_c) else all_c))
     for ln in _read(Path("/proc/interrupts")).splitlines():
@@ -1117,10 +1241,22 @@ def get_boot_state(gdev: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     frl_on = (dcmask & 0x400) != 0
     gtxt, cmd = _read(Path("/etc/default/grub")) + "\n" + _read(Path("/efi/EFI/steamos/grub.cfg")), _read(Path("/proc/cmdline"))
     grub_od, srso_on, grub_srso = "amdgpu.ppfeaturemask=" in gtxt, "spec_rstack_overflow=off" in cmd, "spec_rstack_overflow=off" in gtxt
+    mit_on, grub_mit = "mitigations=off" in cmd, "mitigations=off" in gtxt
     m_dc = re.search(r"amdgpu\.dcfeaturemask=(0x[0-9a-fA-F]+|\d+)", gtxt)
     grub_frl = bool(m_dc and (int(m_dc.group(1), 0) & 0x400) != 0)
     return (
-        {"srso_off_active": srso_on, "grub_srso_off": grub_srso, "reboot_required_for_srso": grub_srso != srso_on, "dcfeaturemask": f"0x{dcmask:x}", "hdmi_frl_active": frl_on, "grub_hdmi_frl": grub_frl, "reboot_required_for_hdmi_frl": grub_frl != frl_on},
+        {
+            "srso_off_active": srso_on or mit_on,
+            "grub_srso_off": grub_srso,
+            "reboot_required_for_srso": grub_srso != srso_on and not mit_on,
+            "mitigations_off_active": mit_on,
+            "grub_mitigations_off": grub_mit,
+            "reboot_required_for_mitigations": grub_mit != mit_on,
+            "dcfeaturemask": f"0x{dcmask:x}",
+            "hdmi_frl_active": frl_on,
+            "grub_hdmi_frl": grub_frl,
+            "reboot_required_for_hdmi_frl": grub_frl != frl_on,
+        },
         {"od_active": od_on, "ppfeaturemask": ppmask, "grub_od_enabled": grub_od, "reboot_required_for_od": grub_od != od_on},
     )
 
@@ -1269,6 +1405,11 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
     if aid and wl_ok and base_disp:
         win_res = base_disp
 
+    hw_telemetry = _read_hw_telemetry(gdev)
+    all_c, _, z4c_c = _hybrid_cpus()
+    if cfg["cpu.hybrid_pin_background"] and z4c_c:
+        _pin_bg_procs(z4c_c)
+
     hw: list[dict[str, str]] = []
     uv, sclk, mclk = cfg["gpu.vddgfx_offset_mv"], cfg["gpu.sclk_max_mhz"], cfg["gpu.mclk_max_mhz"]
     if uv != 0 or sclk != 2450 or mclk != 1125:
@@ -1281,28 +1422,54 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
         )
         hw.append({"label": "GPU OverDrive", "status": "active" if od_ok else "inactive", "detail": od_detail})
     if cfg["gpu.power_cap_w"] != 110 or cfg["gpu.power_profile"] != "default":
-        ghw = Path(ghw_l[0]) if (ghw_l := glob.glob(str(gdev / "hwmon/hwmon*"))) else None
+        ghw = _gpu_hwmon(gdev)
         raw_cap = _read(ghw / "power1_cap") if ghw else ""
         real_w = int(raw_cap) // 1_000_000 if raw_cap.isdigit() else cfg["gpu.power_cap_w"]
         real_prof = _read_gpu_profile(gdev) or cfg["gpu.power_profile"]
-        prof_ok = real_w == cfg["gpu.power_cap_w"] and bool(re.search(rf"\b{GPU_PROFILES[cfg['gpu.power_profile']]}\s+[A-Z0-9_]+\*", _read(gdev / "pp_power_profile_mode")))
+        prof_ok = real_w == cfg["gpu.power_cap_w"] and bool(re.search(rf"\b{GPU_PROFILES[cfg['gpu.power_profile']]}\s+[A-Z0-9_]+\s*\*", _read(gdev / "pp_power_profile_mode")))
         hw.append({"label": "GPU Power & Profile", "status": "active" if prof_ok else "inactive", "detail": f"{real_w} W TGP · {real_prof}"})
 
     scx, scx_on = cfg["cpu.scx_scheduler"], _run_q(["pgrep", "-x", "scx_lavd"]) == 0
-    real_epp = _read(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or cfg["cpu.epp"]
+    dyn_epp_on = _read(Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp")) == "enabled"
+    real_epp = "dynamic" if dyn_epp_on else (_read(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or cfg["cpu.epp"])
     if scx != "off" and not scx_on:
         hw.append({"label": "Hybrid Scheduler (scx_lavd)", "status": "inactive", "detail": f"'{scx}' selected, daemon not running."})
     elif scx != "off" or cfg["cpu.stapm_limit_w"] != 28 or cfg["cpu.epp"] != "balance_performance":
-        hw.append({"label": "CPU Power & Scheduler", "status": "active", "detail": f"{cfg['cpu.stapm_limit_w']}/{cfg['cpu.slow_limit_w']}/{cfg['cpu.fast_limit_w']} W · EPP '{real_epp}' · {scx if scx_on else 'EEVDF'}"})
+        stapm_lbl = f" ({cfg['cpu.stapm_time_s']}s)" if cfg["cpu.stapm_time_s"] != "auto" else ""
+        hw.append({"label": "CPU Power & Scheduler", "status": "active", "detail": f"{cfg['cpu.stapm_limit_w']}/{cfg['cpu.slow_limit_w']}/{cfg['cpu.fast_limit_w']} W{stapm_lbl} · EPP '{real_epp}' · {scx if scx_on else 'EEVDF'}"})
     if cfg["cpu.hybrid_pin_background"] or cfg["cpu.irq_pin_zen4c"]:
-        hw.append({"label": "Zen 4c Isolation", "status": "active", "detail": "Background tasks / I/O IRQs pinned to Zen 4c."})
+        cg_ok = not cfg["cpu.hybrid_pin_background"] or Path("/etc/systemd/system/plugin_loader.service.d/optml-zen4c.conf").is_file()
+        hw.append({"label": "Zen 4c Isolation", "status": "active" if cg_ok else "inactive", "detail": "Cgroup v2 AllowedCPUs + steamwebhelper & I/O IRQs pinned to Zen 4c." if cg_ok else "Re-apply to activate cgroup v2 drop-ins."})
+    if cfg["cpu.disable_c3"]:
+        c3_ok = _read(Path("/sys/devices/system/cpu/cpu0/cpuidle/state3/disable")) == "1"
+        hw.append({"label": "CPU Deep C3 Disabled", "status": "active" if c3_ok else "inactive", "detail": "C3 (350 µs) disabled; C1/C2 (1–18 µs) active." if c3_ok else "C3 still enabled."})
 
     rapl_ok = any((Path(p).stat().st_mode & 0o004) != 0 for p in glob.glob("/sys/class/powercap/intel-rapl:*/energy_uj"))
     hw.append({"label": "Overlay CPU Watt Sensor", "status": "active" if rapl_ok else ("inactive" if cfg["sys.cpu_power_sensor_fix"] else "off"), "detail": "RAPL readable by Steam Overlay." if rapl_ok else "Locked (0.0W in Overlay)."})
     if boot_info["hdmi_frl_active"] or boot_info["grub_hdmi_frl"]:
         hw.append({"label": "Legacy HDMI FRL Flag", "status": "inactive", "detail": "amdgpu.dcfeaturemask=0x402 active — remove in Bootloader & reboot to fix 5 FPS stalls & restore VRR."})
-    if boot_info["grub_srso_off"] or boot_info["srso_off_active"]:
+    if boot_info["grub_mitigations_off"] or boot_info["mitigations_off_active"]:
+        hw.append({"label": "CPU Mitigations Bypass", "status": "active" if boot_info["mitigations_off_active"] else "inactive", "detail": "Active (mitigations=off: STIBP/IBPB/SRSO/VMSCAPE bypassed)." if boot_info["mitigations_off_active"] else "Reboot required to activate mitigations=off."})
+    elif boot_info["grub_srso_off"] or boot_info["srso_off_active"]:
         hw.append({"label": "Zen 4 SRSO Bypass", "status": "active" if boot_info["srso_off_active"] else "inactive", "detail": "Active." if boot_info["srso_off_active"] else "Reboot required."})
+
+    recs: list[dict[str, str]] = []
+    if not boot_info["mitigations_off_active"] and not boot_info["grub_mitigations_off"]:
+        recs.append({"label": "CPU Mitigations (STIBP / IBPB)", "status": "tip", "detail": "Hardware → Bootloader: enable 'Disable All CPU Mitigations' (+2–6% free Zen 4/4c perf/watt)."})
+    if cfg["cpu.scx_scheduler"] in ("off", "performance"):
+        recs.append({"label": "Hybrid Scheduler Efficiency", "status": "tip", "detail": "Hardware → CPU: switch scx_lavd to 'LAVD Autopilot' for core compaction & higher Zen 4 boost under 30 W STAPM."})
+    if Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp").exists() and cfg["cpu.epp"] == "balance_performance":
+        recs.append({"label": "Dynamic Auto-EPP Available", "status": "tip", "detail": "Hardware → CPU: switch EPP to 'Dynamic Auto-EPP' for per-core adaptive efficiency."})
+    if cfg["cpu.stapm_time_s"] == "auto" or (str(cfg["cpu.stapm_time_s"]).isdigit() and int(cfg["cpu.stapm_time_s"]) < 1200):
+        recs.append({"label": "Short CPU STAPM Window", "status": "tip", "detail": "Hardware → CPU: raise STAPM Window to 1800–3600 s to sustain 43 W Slow PPT longer."})
+    if cfg["gpu.power_profile"] in ("default", "3d_fullscreen"):
+        recs.append({"label": "GPU Infinity Cache (FCLK) Profile", "status": "tip", "detail": "Hardware → GPU: try 'OPTML Custom (GFX + FCLK)' for steadier FCLK frametimes with 2 W idle."})
+    if not cfg["cpu.hybrid_pin_background"]:
+        recs.append({"label": "Zen 4c Background Isolation", "status": "tip", "detail": "Hardware → CPU: enable 'Pin Background to Zen 4c' to keep daemons & steamwebhelper off Zen 4."})
+    if not cfg["proton.radv_transfer_queue"]:
+        recs.append({"label": "Async GPU DMA Queue", "status": "tip", "detail": "Proton → Vulkan: enable 'Async GPU DMA Queue' (Mesa 26.2 offloads texture uploads to SDMA)."})
+    if cfg["gpu.power_cap_w"] >= 105 and cfg["gpu.sclk_max_mhz"] >= 2500 and cfg["gpu.vddgfx_offset_mv"] <= -30:
+        recs.append({"label": "GPU Efficiency Sweet-Spot", "status": "tip", "detail": "Optional: 85–95 W Power Cap (or 2375 MHz SCLK) keeps ~96% FPS at 15–25 W less heat."})
 
     dwh = base_disp
     gm: list[dict[str, str]] = []
@@ -1379,7 +1546,7 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
         wl_st, wl_dt = "inactive", "Select GE-Proton & restart game." if not is_ge else "Restart game to activate."
     gitem("Native Wine Wayland", bool(cfg["proton.wayland"]), wl_st, wl_dt, "Armed (GE-Proton, native res).")
 
-    return {"running_app_id": aid, "running_app_name": aname, "game_pid": pid, "game_exe": exe, "proton_used": proton, "is_ge_proton_used": is_ge, "graphics_api": api, "display_res": disp_res, "window_res": win_res, "gamescope_filter": real_fname, "gamescope_sharpness": real_sharp, "gamescope_fsr_feedback": fsr_fb, "hardware_items": hw, "game_items": gm}
+    return {"running_app_id": aid, "running_app_name": aname, "game_pid": pid, "game_exe": exe, "proton_used": proton, "is_ge_proton_used": is_ge, "graphics_api": api, "display_res": disp_res, "window_res": win_res, "gamescope_filter": real_fname, "gamescope_sharpness": real_sharp, "gamescope_fsr_feedback": fsr_fb, "hw_telemetry": hw_telemetry, "hardware_items": hw, "game_items": gm, "recommendations": recs}
 
 
 # --- Decky Plugin Class ---
@@ -1684,6 +1851,11 @@ if __name__ == "__main__":
         boot_or_resume_apply(False)
     elif act == "mark-stable":
         _write_unclean(0)
+        cfg = load_config()
+        if cfg.get("cpu.hybrid_pin_background"):
+            _, _, z4c_c = _hybrid_cpus()
+            if z4c_c:
+                _pin_bg_procs(z4c_c)
         ensure_decky_compat()
     elif act == "auto-update":
         auto_update()

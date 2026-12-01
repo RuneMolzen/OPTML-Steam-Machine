@@ -39,7 +39,7 @@ if [ "${UNINSTALL}" -eq 1 ]; then
     $SUDO rm -f "/etc/systemd/system/${svc}"
   done
   $SUDO systemctl daemon-reload
-  $SUDO rm -rf "${PLUGIN_DIR}" /etc/optml /etc/sudoers.d/optml /etc/profile.d/optml.sh /usr/local/bin/optml "${DECK_HOME}/.local/bin/optml"
+  $SUDO rm -rf "${PLUGIN_DIR}" /etc/optml /etc/sudoers.d/optml /etc/profile.d/optml.sh /usr/local/bin/optml "${DECK_HOME}/.local/bin/optml" "${DECK_HOME}/.config/optml" /etc/systemd/system/*.d/optml-zen4c.conf "${DECK_HOME}/.config/systemd/user"/*.d/optml-zen4c.conf
   $SUDO systemctl try-restart plugin_loader.service 2>/dev/null || true
   echo "OPTML Tuning uninstalled cleanly. Reboot once for stock kernel flags."
   exit 0
