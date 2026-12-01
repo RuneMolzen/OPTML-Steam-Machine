@@ -772,6 +772,9 @@ function OptmlPanel() {
 
           <Accordion title="CPU & Hybrid Zen 4 / 4c" count={modCount("cpu.")} defaultOpen={false}>
             <SelectRow label="Hybrid Scheduler (scx_lavd)" opts={OPTS.scx} value={draft["cpu.scx_scheduler"] ?? "off"} onSelect={(v) => setField("cpu.scx_scheduler", v)} />
+            {draft["cpu.scx_scheduler"] && draft["cpu.scx_scheduler"] !== "off" && (
+              <ToggleRow label="↳ LAVD 2 ms Low-Latency Slice" desc="Cuts max scheduling slice from 5 ms to 2 ms for tighter 1% lows." checked={Boolean(draft["cpu.scx_low_latency"])} onChange={(v) => setField("cpu.scx_low_latency", v)} />
+            )}
             <ToggleRow label="Pin Background to Zen 4c" desc="Kernel cgroup v2 AllowedCPUs + steamwebhelper pinned off 4.86 GHz Zen 4." checked={Boolean(draft["cpu.hybrid_pin_background"])} onChange={(v) => setField("cpu.hybrid_pin_background", v)} />
             <ToggleRow label="Offload I/O IRQs to Zen 4c" desc="Routes USB, network & GPU interrupts to Zen 4c cores." checked={Boolean(draft["cpu.irq_pin_zen4c"])} onChange={(v) => setField("cpu.irq_pin_zen4c", v)} />
             <ToggleRow label="Disable Deep C3 Sleep" desc="Eliminates 350 µs C3 wake jitter (keeps C1/C2 1–18 µs; ~1–2 W idle)." checked={Boolean(draft["cpu.disable_c3"])} onChange={(v) => setField("cpu.disable_c3", v)} />
@@ -791,7 +794,8 @@ function OptmlPanel() {
           </Accordion>
 
           <Accordion title="Memory & SSD Guard" count={modCount("ssd.") + ["sys.swappiness", "sys.mem_latency_tune", "sys.thp"].filter((k) => draft[k] !== stock[k]).length} defaultOpen={false}>
-            <ToggleRow label="Memory & I/O Anti-Stutter" desc="Stops proactive THP compaction stalls & caps dirty writeback bursts." checked={Boolean(draft["sys.mem_latency_tune"])} onChange={(v) => setField("sys.mem_latency_tune", v)} />
+            <ToggleRow label="Memory & I/O Anti-Stutter" desc="THP defrag=never, shmem hugepages, MGLRU 1s TTL, kswapd boost=0, timer pin & dirty caps." checked={Boolean(draft["sys.mem_latency_tune"])} onChange={(v) => setField("sys.mem_latency_tune", v)} />
+            <ToggleRow label="NVMe Zero-Stutter I/O" desc="Sets NVMe APST QoS to 0 µs (stops 100 ms deep-sleep stutters) + rq_affinity=2, wbt=0, 256K RA." checked={Boolean(draft["ssd.nvme_low_latency"])} onChange={(v) => setField("ssd.nvme_low_latency", v)} />
             <ToggleRow label="SSD Wear Guard" desc="Enables noatime on /home & /var + weekly NVMe fstrim." checked={Boolean(draft["ssd.wear_guard"])} onChange={(v) => setField("ssd.wear_guard", v)} />
             <ToggleRow label="RAM System Logs" desc="Keeps journald & gpu-trace logs in RAM instead of SSD writes." checked={Boolean(draft["ssd.ram_logs"])} onChange={(v) => setField("ssd.ram_logs", v)} />
             <SliderRow label="SSD Writeback" desc="Dirty cache flush interval (Stock 5 s; 15–30 s merges small writes)." value={Number(draft["ssd.writeback_s"] ?? 5)} min={5} max={60} step={5} suffix=" s" reset={5} onChange={(v) => setField("ssd.writeback_s", v)} />
@@ -799,8 +803,10 @@ function OptmlPanel() {
             <SelectRow label="Huge Pages (THP)" opts={OPTS.thp} value={draft["sys.thp"] ?? "always"} onSelect={(v) => setField("sys.thp", v)} />
           </Accordion>
 
-          <Accordion title="PCIe, Overlay & Latency" count={["sys.pcie_aspm", "sys.nmi_watchdog", "sys.trim_bg_services", "sys.cpu_power_sensor_fix", "sys.split_lock_mitigate"].filter((k) => draft[k] !== stock[k]).length} defaultOpen={false}>
+          <Accordion title="PCIe, Overlay & Latency" count={["sys.pcie_aspm", "sys.pcie_mrrs_4096", "sys.net_bbr", "sys.nmi_watchdog", "sys.trim_bg_services", "sys.cpu_power_sensor_fix", "sys.split_lock_mitigate"].filter((k) => draft[k] !== stock[k]).length} defaultOpen={false}>
+            <ToggleRow label="PCIe 4096 B DMA Reads (MRRS)" desc="Raises GPU (PCIe 4.0 x8) & NVMe MaxReadReq from 512 B → 4096 B (8× larger ReBAR/GTT reads)." checked={Boolean(draft["sys.pcie_mrrs_4096"])} onChange={(v) => setField("sys.pcie_mrrs_4096", v)} />
             <SelectRow label="PCIe Power (ASPM)" opts={OPTS.aspm} value={draft["sys.pcie_aspm"] ?? "default"} onSelect={(v) => setField("sys.pcie_aspm", v)} />
+            <ToggleRow label="TCP BBR + Fair Queue" desc="Switches Linux TCP from cubic → BBR + fq for lower ping jitter & faster Steam downloads." checked={Boolean(draft["sys.net_bbr"])} onChange={(v) => setField("sys.net_bbr", v)} />
             <ToggleRow label="Disable NMI Watchdog" desc="Stops periodic debug interrupts across all 12 threads." checked={Number(draft["sys.nmi_watchdog"] ?? 1) === 0} onChange={(v) => setField("sys.nmi_watchdog", v ? 0 : 1)} />
             <ToggleRow label="Pause Debug & Print Services" desc="Stops gpu-trace, devkit, log-submitter & CUPS spooler." checked={Boolean(draft["sys.trim_bg_services"])} onChange={(v) => setField("sys.trim_bg_services", v)} />
             <ToggleRow label="Fix Overlay 0.0W CPU Sensor" desc="Grants mangoapp read access to RAPL energy_uj." checked={Boolean(draft["sys.cpu_power_sensor_fix"] ?? true)} onChange={(v) => setField("sys.cpu_power_sensor_fix", v)} />

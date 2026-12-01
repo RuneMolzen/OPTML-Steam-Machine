@@ -16,7 +16,7 @@ MP1_BOX = (0x03B10528, 0x03B10578, 0x03B10998)
 HOOK_MARKER = "# OPTML_MANAGED_USER_SETTINGS = 1"
 
 GPU_PROFILES = {"default": 0, "3d_fullscreen": 1, "power_saving": 2, "video": 3, "vr": 4, "compute": 5, "custom": 6, "window_3d": 7}
-GPU_CUSTOM_ROWS = ("6 0 0 3 0 1 4 0 650", "6 1 0 2 0 1 1 0 0")
+GPU_CUSTOM_ROWS = ("6 0 0 3 0 1 4 0 800", "6 1 0 2 0 1 4 0 500")
 BG_PROCS = {
     "steamwebhelper", "PluginLoader", "pipewire", "pipewire-pulse", "wireplumber", "NetworkManager",
     "wpa_supplicant", "bluetoothd", "systemd-journald", "udisksd", "polkitd", "avahi-daemon",
@@ -53,6 +53,7 @@ SCHEMA: dict[str, tuple[str, Any, Any]] = {
     "cpu.smu_perf_mode": ("enum", "auto", ("auto", "max_performance", "power_saving")),
     "cpu.epp": ("enum", "balance_performance", ("performance", "balance_performance", "dynamic", "balance_power", "power")),
     "cpu.scx_scheduler": ("enum", "off", ("off", "autopilot", "performance", "balanced", "powersave")),
+    "cpu.scx_low_latency": ("bool", False, None),
     "cpu.boost": ("bool", True, None),
     "cpu.zen4_max_khz": ("int", 4863535, (421838, 4863535)),
     "cpu.zen4c_max_khz": ("int", 4863535, (421838, 4863535)),
@@ -60,15 +61,18 @@ SCHEMA: dict[str, tuple[str, Any, Any]] = {
     "cpu.irq_pin_zen4c": ("bool", False, None),
     "cpu.disable_c3": ("bool", False, None),
     "sys.pcie_aspm": ("enum", "default", ("default", "performance", "powersave", "powersupersave")),
+    "sys.pcie_mrrs_4096": ("bool", False, None),
     "sys.nmi_watchdog": ("int", 1, (0, 1)),
     "sys.thp": ("enum", "always", ("always", "madvise", "never")),
     "sys.swappiness": ("int", 60, (0, 200)),
     "sys.mem_latency_tune": ("bool", False, None),
+    "sys.net_bbr": ("bool", False, None),
     "sys.trim_bg_services": ("bool", False, None),
     "sys.cpu_power_sensor_fix": ("bool", True, None),
     "sys.split_lock_mitigate": ("int", 0, (0, 1)),
     "ssd.wear_guard": ("bool", False, None),
     "ssd.ram_logs": ("bool", False, None),
+    "ssd.nvme_low_latency": ("bool", False, None),
     "ssd.writeback_s": ("int", 5, (5, 60)),
     "proton.vkd3d_8gb_vram": ("bool", False, None),
     "proton.radv_nircache": ("bool", False, None),
@@ -917,6 +921,53 @@ def _sync_bg_cpuset(enabled: bool, all_c: set[int], z4c_c: set[int]) -> None:
         _run_q([*_deck_env({"DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus"}), "systemctl", "--user", "daemon-reload"])
 
 
+def _pcie_mrrs(pci_dir: Path, target_code: int | None = None) -> int | None:
+    """Read or update PCIe DevCtl MaxReadReq (bits 14:12, code 2=512B, 5=4096B) via dynamic PCIe Cap ID 0x10 walk."""
+    cfg_p = pci_dir / "config"
+    if not cfg_p.is_file():
+        return None
+    mode = "r+b" if target_code is not None else "rb"
+    try:
+        with open(cfg_p, mode, buffering=0) as f:
+            f.seek(0x06)
+            if not (struct.unpack("<H", f.read(2))[0] & 0x10):
+                return None
+            f.seek(0x34)
+            ptr = f.read(1)[0] & 0xFC
+            seen: set[int] = set()
+            for _ in range(48):
+                if ptr < 0x40 or ptr in seen:
+                    return None
+                seen.add(ptr)
+                f.seek(ptr)
+                cap_id, nxt = struct.unpack("<BB", f.read(2))
+                if cap_id == 0x10:
+                    off = ptr + 0x08
+                    f.seek(off)
+                    devctl = struct.unpack("<H", f.read(2))[0]
+                    cur_code = (devctl >> 12) & 0x7
+                    if target_code is not None and cur_code != (target_code & 0x7):
+                        new_val = (devctl & ~0x7000) | ((target_code & 0x7) << 12)
+                        f.seek(off)
+                        f.write(struct.pack("<H", new_val))
+                        f.seek(off)
+                        cur_code = (struct.unpack("<H", f.read(2))[0] >> 12) & 0x7
+                    return 128 << cur_code
+                ptr = nxt & 0xFC
+    except OSError:
+        return None
+    return None
+
+
+def _pcie_mrrs_targets(gdev: Path) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = [("GPU", gdev)]
+    for nd in sorted(glob.glob("/sys/class/nvme/nvme*/device")):
+        p = Path(nd).resolve()
+        if (p / "config").is_file() and all(x[1] != p for x in out):
+            out.append((Path(nd).parent.name.upper(), p))
+    return out
+
+
 def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]:
     warnings, cfg, gdev = [], normalize_config(cfg), _gpu_dev()
     ghw = _gpu_hwmon(gdev)
@@ -956,7 +1007,13 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
         cur_ptxt = _read(prof_p)
         is_active = bool(re.search(rf"\b{want_prof_id}\s+[A-Z0-9_]+\s*\*", cur_ptxt))
         if cfg["gpu.power_profile"] == "custom":
-            custom_ok = is_active and bool(re.search(r"Gfx_IdleHystLimit(?:\s+\d+){6}\s+3\b", cur_ptxt)) and bool(re.search(r"Fclk_IdleHystLimit(?:\s+\d+){6}\s+2\b", cur_ptxt))
+            custom_ok = (
+                is_active
+                and bool(re.search(r"Gfx_IdleHystLimit(?:\s+\d+){6}\s+3\b", cur_ptxt))
+                and bool(re.search(r"Gfx_BoosterFreq(?:\s+\d+){6}\s+800\b", cur_ptxt))
+                and bool(re.search(r"Fclk_IdleHystLimit(?:\s+\d+){6}\s+2\b", cur_ptxt))
+                and bool(re.search(r"Fclk_BoosterFreq(?:\s+\d+){6}\s+500\b", cur_ptxt))
+            )
             if not custom_ok:
                 try:
                     for row in GPU_CUSTOM_ROWS:
@@ -1039,7 +1096,8 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
                 scx_conf.unlink(missing_ok=True)
                 _run_q(["systemctl", "daemon-reload"])
         else:
-            want_scx = f'[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nEnvironment="SCX_FLAGS_OVERRIDE=--{scx}"\n'
+            scx_flags = f"--{scx} --slice-max-us 2000 --pinned-slice-us 2000" if cfg["cpu.scx_low_latency"] else f"--{scx}"
+            want_scx = f'[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nEnvironment="SCX_FLAGS_OVERRIDE={scx_flags}"\n'
             if _read(scx_conf) != want_scx.strip() or _run_q(["systemctl", "is-active", "--quiet", "scx.service"]) != 0:
                 scx_conf.parent.mkdir(parents=True, exist_ok=True)
                 scx_conf.write_text(want_scx, "utf-8")
@@ -1059,6 +1117,11 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
                 _run_q(["systemctl", "start", "jupiter-fan-control.service"])
             break
 
+    mrrs_code = 5 if cfg["sys.pcie_mrrs_4096"] else 2
+    for lbl, pdev in _pcie_mrrs_targets(gdev):
+        if _pcie_mrrs(pdev, mrrs_code) is None and cfg["sys.pcie_mrrs_4096"]:
+            warnings.append(f"PCIe MRRS ({lbl}): unable to update")
+
     for bp2, key in ((Path("/sys/module/pcie_aspm/parameters/policy"), "sys.pcie_aspm"), (Path("/sys/kernel/mm/transparent_hugepage/enabled"), "sys.thp")):
         if bp2.exists() and f"[{cfg[key]}]" not in _read(bp2):
             try:
@@ -1066,14 +1129,38 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
             except OSError as exc:
                 warnings.append(f"{bp2.name}: {exc}")
 
-    for sp, sv in ((Path("/proc/sys/vm/swappiness"), str(cfg["sys.swappiness"])), (Path("/proc/sys/kernel/split_lock_mitigate"), str(cfg["sys.split_lock_mitigate"])), (Path("/proc/sys/kernel/nmi_watchdog"), str(cfg["sys.nmi_watchdog"])), (Path("/proc/sys/vm/dirty_writeback_centisecs"), str(cfg["ssd.writeback_s"] * 100)), (Path("/proc/sys/vm/compaction_proactiveness"), "0" if cfg["sys.mem_latency_tune"] else "20"), (Path("/proc/sys/vm/page_lock_unfairness"), "1" if cfg["sys.mem_latency_tune"] else "5")):
+    ml = bool(cfg["sys.mem_latency_tune"])
+    for bp3, want_tok in (
+        (Path("/sys/kernel/mm/transparent_hugepage/defrag"), "never" if ml else "madvise"),
+        (Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled"), "within_size" if ml else "advise"),
+    ):
+        if bp3.exists() and f"[{want_tok}]" not in _read(bp3):
+            try:
+                _write(bp3, want_tok)
+            except OSError:
+                pass
+
+    for sp, sv in (
+        (Path("/proc/sys/vm/swappiness"), str(cfg["sys.swappiness"])),
+        (Path("/proc/sys/kernel/split_lock_mitigate"), str(cfg["sys.split_lock_mitigate"])),
+        (Path("/proc/sys/kernel/nmi_watchdog"), str(cfg["sys.nmi_watchdog"])),
+        (Path("/proc/sys/vm/dirty_writeback_centisecs"), str(cfg["ssd.writeback_s"] * 100)),
+        (Path("/proc/sys/vm/compaction_proactiveness"), "0" if ml else "20"),
+        (Path("/proc/sys/vm/page_lock_unfairness"), "1" if ml else "5"),
+        (Path("/sys/kernel/mm/transparent_hugepage/khugepaged/defrag"), "0" if ml else "1"),
+        (Path("/sys/kernel/mm/lru_gen/min_ttl_ms"), "1000" if ml else "0"),
+        (Path("/proc/sys/vm/watermark_boost_factor"), "0" if ml else "15000"),
+        (Path("/proc/sys/vm/page-cluster"), "0" if ml else "3"),
+        (Path("/proc/sys/vm/vfs_cache_pressure"), "50" if ml else "100"),
+        (Path("/proc/sys/kernel/timer_migration"), "0" if ml else "1"),
+    ):
         if sp.exists() and _read(sp) != sv:
             try:
                 _write(sp, sv)
             except OSError:
                 pass
 
-    if cfg["sys.mem_latency_tune"]:
+    if ml:
         for p, v in ((Path("/proc/sys/vm/dirty_background_bytes"), "67108864"), (Path("/proc/sys/vm/dirty_bytes"), "268435456")):
             if p.exists() and _read(p) != v:
                 try:
@@ -1085,6 +1172,43 @@ def apply_config(cfg: dict[str, Any], force_od_reset: bool = False) -> list[str]
             if p.exists():
                 try:
                     _write(p, v)
+                except OSError:
+                    pass
+
+    if cfg["sys.net_bbr"]:
+        if "bbr" not in _read(Path("/proc/sys/net/ipv4/tcp_available_congestion_control")):
+            _run_q(["modprobe", "tcp_bbr"])
+        _run_q(["modprobe", "sch_fq"])
+        for np, nv in ((Path("/proc/sys/net/core/default_qdisc"), "fq"), (Path("/proc/sys/net/ipv4/tcp_congestion_control"), "bbr")):
+            if np.exists() and _read(np) != nv:
+                try:
+                    _write(np, nv)
+                except OSError:
+                    pass
+    else:
+        for np, nv in ((Path("/proc/sys/net/core/default_qdisc"), "fq_codel"), (Path("/proc/sys/net/ipv4/tcp_congestion_control"), "cubic")):
+            if np.exists() and _read(np) != nv:
+                try:
+                    _write(np, nv)
+                except OSError:
+                    pass
+
+    nv_ll = bool(cfg["ssd.nvme_low_latency"])
+    for nqos in sorted(glob.glob("/sys/class/nvme/nvme*/power/pm_qos_latency_tolerance_us")):
+        p = Path(nqos)
+        want_q = "0" if nv_ll else "100000"
+        if _read(p) != want_q:
+            try:
+                _write(p, want_q)
+            except OSError:
+                pass
+    for nq in sorted(glob.glob("/sys/block/nvme*n*/queue")):
+        qd = Path(nq)
+        for fn, val in (("rq_affinity", "2" if nv_ll else "1"), ("wbt_lat_usec", "0" if nv_ll else "2000"), ("read_ahead_kb", "256" if nv_ll else "128")):
+            fp = qd / fn
+            if fp.exists() and _read(fp) != val:
+                try:
+                    _write(fp, val)
                 except OSError:
                     pass
 
@@ -1432,17 +1556,37 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
     scx, scx_on = cfg["cpu.scx_scheduler"], _run_q(["pgrep", "-x", "scx_lavd"]) == 0
     dyn_epp_on = _read(Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp")) == "enabled"
     real_epp = "dynamic" if dyn_epp_on else (_read(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")) or cfg["cpu.epp"])
+    scx_2ms = scx_on and any("slice-max-us" in _read(Path(p) / "cmdline").replace("\x00", " ") for p in glob.glob("/proc/[0-9]*") if _read(Path(p) / "comm") == "scx_lavd")
     if scx != "off" and not scx_on:
         hw.append({"label": "Hybrid Scheduler (scx_lavd)", "status": "inactive", "detail": f"'{scx}' selected, daemon not running."})
     elif scx != "off" or cfg["cpu.stapm_limit_w"] != 28 or cfg["cpu.epp"] != "balance_performance":
         stapm_lbl = f" ({cfg['cpu.stapm_time_s']}s)" if cfg["cpu.stapm_time_s"] != "auto" else ""
-        hw.append({"label": "CPU Power & Scheduler", "status": "active", "detail": f"{cfg['cpu.stapm_limit_w']}/{cfg['cpu.slow_limit_w']}/{cfg['cpu.fast_limit_w']} W{stapm_lbl} · EPP '{real_epp}' · {scx if scx_on else 'EEVDF'}"})
+        slice_lbl = " · 2ms slice" if scx_2ms else ""
+        hw.append({"label": "CPU Power & Scheduler", "status": "active", "detail": f"{cfg['cpu.stapm_limit_w']}/{cfg['cpu.slow_limit_w']}/{cfg['cpu.fast_limit_w']} W{stapm_lbl} · EPP '{real_epp}' · {scx if scx_on else 'EEVDF'}{slice_lbl}"})
     if cfg["cpu.hybrid_pin_background"] or cfg["cpu.irq_pin_zen4c"]:
         cg_ok = not cfg["cpu.hybrid_pin_background"] or Path("/etc/systemd/system/plugin_loader.service.d/optml-zen4c.conf").is_file()
         hw.append({"label": "Zen 4c Isolation", "status": "active" if cg_ok else "inactive", "detail": "Cgroup v2 AllowedCPUs + steamwebhelper & I/O IRQs pinned to Zen 4c." if cg_ok else "Re-apply to activate cgroup v2 drop-ins."})
     if cfg["cpu.disable_c3"]:
         c3_ok = _read(Path("/sys/devices/system/cpu/cpu0/cpuidle/state3/disable")) == "1"
         hw.append({"label": "CPU Deep C3 Disabled", "status": "active" if c3_ok else "inactive", "detail": "C3 (350 µs) disabled; C1/C2 (1–18 µs) active." if c3_ok else "C3 still enabled."})
+    if cfg["sys.pcie_mrrs_4096"]:
+        mrrs_vals = [(lbl, _pcie_mrrs(pdev)) for lbl, pdev in _pcie_mrrs_targets(gdev)]
+        mrrs_ok = bool(mrrs_vals) and all(v == 4096 for _, v in mrrs_vals)
+        hw.append({"label": "PCIe 4096 B DMA Reads", "status": "active" if mrrs_ok else "inactive", "detail": " · ".join(f"{l}: {v or '?'}B" for l, v in mrrs_vals)})
+    if cfg["ssd.nvme_low_latency"]:
+        nqos_v = _read(Path("/sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us"))
+        rq_v = _read(Path("/sys/block/nvme0n1/queue/rq_affinity"))
+        nv_ok = nqos_v == "0" and rq_v == "2"
+        hw.append({"label": "NVMe Zero-Stutter I/O", "status": "active" if nv_ok else "inactive", "detail": f"APST QoS {nqos_v or '?'} µs · rq_affinity={rq_v or '?'} · wbt=0 · RA=256K"})
+    if cfg["sys.mem_latency_tune"]:
+        defrag_ok = "[never]" in _read(Path("/sys/kernel/mm/transparent_hugepage/defrag"))
+        ttl_v = _read(Path("/sys/kernel/mm/lru_gen/min_ttl_ms"))
+        wb_v = _read(Path("/proc/sys/vm/watermark_boost_factor"))
+        hw.append({"label": "VM / THP / MGLRU Anti-Stutter", "status": "active" if (defrag_ok and ttl_v == "1000" and wb_v == "0") else "inactive", "detail": f"THP defrag=never · shmem=within_size · MGLRU TTL {ttl_v}ms · kswapd boost={wb_v}"})
+    if cfg["sys.net_bbr"]:
+        cc = _read(Path("/proc/sys/net/ipv4/tcp_congestion_control"))
+        qd = _read(Path("/proc/sys/net/core/default_qdisc"))
+        hw.append({"label": "Network TCP BBR + FQ", "status": "active" if cc == "bbr" else "inactive", "detail": f"CC={cc} · qdisc={qd}"})
 
     rapl_ok = any((Path(p).stat().st_mode & 0o004) != 0 for p in glob.glob("/sys/class/powercap/intel-rapl:*/energy_uj"))
     hw.append({"label": "Overlay CPU Watt Sensor", "status": "active" if rapl_ok else ("inactive" if cfg["sys.cpu_power_sensor_fix"] else "off"), "detail": "RAPL readable by Steam Overlay." if rapl_ok else "Locked (0.0W in Overlay)."})
@@ -1458,18 +1602,24 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
         recs.append({"label": "CPU Mitigations (STIBP / IBPB)", "status": "tip", "detail": "Hardware → Bootloader: enable 'Disable All CPU Mitigations' (+2–6% free Zen 4/4c perf/watt)."})
     if cfg["cpu.scx_scheduler"] in ("off", "performance"):
         recs.append({"label": "Hybrid Scheduler Efficiency", "status": "tip", "detail": "Hardware → CPU: switch scx_lavd to 'LAVD Autopilot' for core compaction & higher Zen 4 boost under 30 W STAPM."})
+    if cfg["cpu.scx_scheduler"] != "off" and not cfg["cpu.scx_low_latency"]:
+        recs.append({"label": "scx_lavd 2 ms Low-Latency Slice", "status": "tip", "detail": "Hardware → CPU: enable 'LAVD 2 ms Low-Latency Slice' to cut max scheduling slice from 5 ms to 2 ms."})
     if Path("/sys/devices/system/cpu/amd_pstate/dynamic_epp").exists() and cfg["cpu.epp"] == "balance_performance":
         recs.append({"label": "Dynamic Auto-EPP Available", "status": "tip", "detail": "Hardware → CPU: switch EPP to 'Dynamic Auto-EPP' for per-core adaptive efficiency."})
     if cfg["cpu.stapm_time_s"] == "auto" or (str(cfg["cpu.stapm_time_s"]).isdigit() and int(cfg["cpu.stapm_time_s"]) < 1200):
         recs.append({"label": "Short CPU STAPM Window", "status": "tip", "detail": "Hardware → CPU: raise STAPM Window to 1800–3600 s to sustain 43 W Slow PPT longer."})
     if cfg["gpu.power_profile"] in ("default", "3d_fullscreen"):
         recs.append({"label": "GPU Infinity Cache (FCLK) Profile", "status": "tip", "detail": "Hardware → GPU: try 'OPTML Custom (GFX + FCLK)' for steadier FCLK frametimes with 2 W idle."})
+    if not cfg["sys.pcie_mrrs_4096"]:
+        recs.append({"label": "PCIe MaxReadReq Capped at 512 B", "status": "tip", "detail": "Hardware → PCIe & Latency: enable 'PCIe 4096 B DMA Reads' (8× larger GPU ReBAR/GTT & NVMe read bursts)."})
+    if not cfg["ssd.nvme_low_latency"]:
+        recs.append({"label": "NVMe 100 ms Deep Sleep (APST)", "status": "tip", "detail": "Hardware → Memory & SSD: enable 'NVMe Zero-Stutter I/O' (sets APST QoS to 0 µs + rq_affinity=2)."})
     if not cfg["cpu.hybrid_pin_background"]:
         recs.append({"label": "Zen 4c Background Isolation", "status": "tip", "detail": "Hardware → CPU: enable 'Pin Background to Zen 4c' to keep daemons & steamwebhelper off Zen 4."})
+    if not cfg["sys.net_bbr"]:
+        recs.append({"label": "TCP BBR Low-Jitter Networking", "status": "tip", "detail": "Hardware → PCIe & Latency: enable 'TCP BBR + Fair Queue' for lower online ping jitter & faster downloads."})
     if not cfg["proton.radv_transfer_queue"]:
         recs.append({"label": "Async GPU DMA Queue", "status": "tip", "detail": "Proton → Vulkan: enable 'Async GPU DMA Queue' (Mesa 26.2 offloads texture uploads to SDMA)."})
-    if cfg["gpu.power_cap_w"] >= 105 and cfg["gpu.sclk_max_mhz"] >= 2500 and cfg["gpu.vddgfx_offset_mv"] <= -30:
-        recs.append({"label": "GPU Efficiency Sweet-Spot", "status": "tip", "detail": "Optional: 85–95 W Power Cap (or 2375 MHz SCLK) keeps ~96% FPS at 15–25 W less heat."})
 
     dwh = base_disp
     gm: list[dict[str, str]] = []
