@@ -190,6 +190,8 @@ const CSS = `
 .optml-tab{flex:1 1 0!important;min-width:0!important;padding:7px 4px!important;font-size:11.5px!important;font-weight:600!important;text-align:center!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;border-radius:6px!important;border:2px solid transparent!important;background:rgba(255,255,255,.04)!important;color:rgba(255,255,255,.72)!important;cursor:pointer!important;box-sizing:border-box!important}
 .optml-tab.active{background:rgba(16,185,129,.22)!important;color:#6ee7b7!important;border-bottom-color:#34d399!important;font-weight:700!important}
 .optml-tab.focused,.optml-tab.gpfocus,.optml-tab:focus{background:#fff!important;color:#0f172a!important;border-color:#34d399!important;outline:none!important}
+.optml-card{transition:border-color .1s,background .1s}
+.optml-card.focused,.optml-card.gpfocus,.optml-card:focus{border-color:#6ee7b7!important;background:rgba(255,255,255,.11)!important;outline:none!important}
 .optml-root .${gamepadDialogClasses.FieldLabelRow}{display:flex!important;align-items:baseline!important;justify-content:space-between!important;gap:8px!important;width:100%!important}
 .optml-root .${gamepadDialogClasses.FieldLabel}{font-size:13px!important;line-height:1.25!important;min-width:0!important;flex:1 1 auto!important}
 .optml-root .${gamepadDialogClasses.FieldLabelValue},.optml-root .${gamepadSliderClasses.DescriptionValue},.optml-root .${gamepadSliderClasses.EditableValue},.optml-root .${gamepadSliderClasses.FakeEditableValue}{flex:0 0 auto!important;white-space:nowrap!important;font-size:12.5px!important;font-weight:600!important;color:#6ee7b7!important;margin-left:6px!important}
@@ -388,13 +390,19 @@ function DiagCard({ item, stockLabel = "OFF" }: { item: DiagItem; stockLabel?: s
   }[item.status] ?? ["rgba(255,255,255,.45)", stockLabel, "rgba(255,255,255,.1)", "rgba(255,255,255,.04)"];
   return (
     <PanelSectionRow>
-      <div style={{ width: "100%", boxSizing: "border-box", background: map[3], border: `1px solid ${map[2]}`, borderRadius: 6, padding: "6px 8px" }}>
+      <Focusable
+        tabIndex={0}
+        focusClassName="focused"
+        className="optml-card"
+        onActivate={() => {}}
+        style={{ width: "100%", boxSizing: "border-box", background: map[3], border: `1px solid ${map[2]}`, borderRadius: 6, padding: "6px 8px" }}
+      >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 11.3, fontWeight: 600 }}>
           <span>{item.label}</span>
           <span style={{ color: map[0], fontSize: 10, fontWeight: 700, whiteSpace: "nowrap" }}>{map[1]}</span>
         </div>
         <div style={{ fontSize: 10.3, lineHeight: 1.35, opacity: item.status === "off" ? 0.6 : 0.88, marginTop: 2 }}>{item.detail}</div>
-      </div>
+      </Focusable>
     </PanelSectionRow>
   );
 }
@@ -893,7 +901,7 @@ function OptmlPanel() {
 
           <Accordion title="4. Sync, Wayland & Pacing" count={syncMods} defaultOpen={false}>
             <ToggleRow label="Kernel 7.2 NTSync" desc="Fast native /dev/ntsync synchronization." disabled={!pr?.ntsync_available} checked={Boolean(draft["proton.ntsync"])} onChange={(v) => setField("proton.ntsync", v)} />
-            <ToggleRow label="Native Wine Wayland" desc={hasGe ? "Bypasses Xwayland via PROTON_ENABLE_WAYLAND=1." : geLockMsg} disabled={!hasGe} checked={Boolean(draft["proton.wayland"])} onChange={(v) => setField("proton.wayland", v)} />
+            <ToggleRow label="Native Wine Wayland" desc={hasGe ? "Desktop Mode only (Gaming Mode uses Gamescope WSI)." : geLockMsg} disabled={!hasGe} checked={Boolean(draft["proton.wayland"])} onChange={(v) => setField("proton.wayland", v)} />
             {hasGe && Boolean(draft["proton.wayland"]) && <ToggleRow label="↳ Wayland HDR" desc="Enables PROTON_ENABLE_HDR=1." checked={Boolean(draft["proton.wayland_hdr"])} onChange={(v) => setField("proton.wayland_hdr", v)} />}
             <SelectRow label="Driver Frame Pacing" opts={OPTS.pace} value={draft["proton.dxvk_frame_pace"] ?? "off"} onSelect={(v) => setField("proton.dxvk_frame_pace", v)} />
           </Accordion>
@@ -914,7 +922,13 @@ function OptmlPanel() {
         <>
           <PanelSection title="Live Runtime Status">
             <PanelSectionRow>
-              <div style={{ background: diag.game_pid ? "rgba(16,185,129,.12)" : "rgba(255,255,255,.05)", border: `1px solid ${diag.game_pid ? "rgba(52,211,153,.35)" : "rgba(255,255,255,.14)"}`, borderRadius: 6, padding: "8px 10px", fontSize: 10.8, lineHeight: 1.4, width: "100%", boxSizing: "border-box" }}>
+              <Focusable
+                tabIndex={0}
+                focusClassName="focused"
+                className="optml-card"
+                onActivate={() => {}}
+                style={{ background: diag.game_pid ? "rgba(16,185,129,.12)" : "rgba(255,255,255,.05)", border: `1px solid ${diag.game_pid ? "rgba(52,211,153,.35)" : "rgba(255,255,255,.14)"}`, borderRadius: 6, padding: "8px 10px", fontSize: 10.8, lineHeight: 1.4, width: "100%", boxSizing: "border-box" }}
+              >
                 {diag.game_pid ? (
                   <>
                     <b style={{ color: "#6ee7b7" }}>● {gameTitle} ({diag.game_exe || `PID ${diag.game_pid}`})</b>
@@ -929,11 +943,17 @@ function OptmlPanel() {
                 ) : (
                   <div><b>○ No Game Running</b> — launch a game to verify active Proton & Upscaler hooks.</div>
                 )}
-              </div>
+              </Focusable>
             </PanelSectionRow>
             {diag.hw_telemetry && (diag.hw_telemetry.gpu_power_w !== undefined || diag.hw_telemetry.gpu_edge_c !== undefined) && (
               <PanelSectionRow>
-                <div style={{ background: "rgba(255,255,255,.04)", border: "1px solid rgba(255,255,255,.12)", borderRadius: 6, padding: "6px 9px", fontSize: 10.5, lineHeight: 1.45, width: "100%", boxSizing: "border-box" }}>
+                <Focusable
+                  tabIndex={0}
+                  focusClassName="focused"
+                  className="optml-card"
+                  onActivate={() => {}}
+                  style={{ background: "rgba(255,255,255,.04)", border: "1px solid rgba(255,255,255,.12)", borderRadius: 6, padding: "6px 9px", fontSize: 10.5, lineHeight: 1.45, width: "100%", boxSizing: "border-box" }}
+                >
                   <div style={{ fontWeight: 700, color: "#93c5fd", marginBottom: 2 }}>Silicon Snapshot (On-Demand · 0% Polling)</div>
                   <div>
                     GPU: <b>{diag.hw_telemetry.gpu_sclk_mhz ?? 0} MHz</b> · VRAM: <b>{diag.hw_telemetry.gpu_mclk_mhz ?? 0} MHz</b> · {diag.hw_telemetry.gpu_vddgfx_mv ?? 0} mV · <b>{diag.hw_telemetry.gpu_power_w ?? 0} W</b>
@@ -941,7 +961,7 @@ function OptmlPanel() {
                   <div>
                     Temps: Edge <b>{diag.hw_telemetry.gpu_edge_c ?? "?"}°C</b> · Hotspot <b>{diag.hw_telemetry.gpu_hotspot_c ?? "?"}°C</b> · VRAM <b>{diag.hw_telemetry.gpu_mem_c ?? "?"}°C</b>{diag.hw_telemetry.cpu_temp_c !== undefined ? <> · CPU <b>{diag.hw_telemetry.cpu_temp_c}°C</b></> : null}
                   </div>
-                </div>
+                </Focusable>
               </PanelSectionRow>
             )}
             <PanelSectionRow><ButtonItem layout="below" onClick={() => refresh(false)}>Refresh Status</ButtonItem></PanelSectionRow>

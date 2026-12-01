@@ -133,8 +133,6 @@ if _gu is not None:
             if _flt in ("fsr", "nis", "sgsr"):
                 _sp.Popen([_gctl, "scaling_sharpness", str(int(_gs.get("gamescope_sharpness", 5)))], env=_ge, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
     except Exception: pass
-if _eff.get("PROTON_ENABLE_WAYLAND") == "1" and _fres == "native" and not _os.environ.get("WAYLAND_DISPLAY") and _os.environ.get("GAMESCOPE_WAYLAND_DISPLAY"):
-    _eff["WAYLAND_DISPLAY"] = _os.environ["GAMESCOPE_WAYLAND_DISPLAY"]
 if _eff.get("ENABLE_LAYER_MESA_ANTI_LAG") == "1":
     _eff.setdefault("DXVK_LATENCY_SLEEP", "1"); _eff.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "1")
 user_settings.update(_eff)
@@ -552,8 +550,10 @@ def _build_proton_env(cfg: dict[str, Any]) -> dict[str, str]:
     env: dict[str, str] = {}
     if cfg.get("proton.vkd3d_8gb_vram"):
         env["VKD3D_CONFIG"] = "no_upload_hvv"
-    if radv := [f for k, f in (("proton.radv_nircache", "nircache"), ("proton.radv_transfer_queue", "transfer_queue")) if cfg.get(k)]:
-        env["RADV_PERFTEST"] = ",".join(radv)
+    if cfg.get("proton.radv_nircache"):
+        env["RADV_PERFTEST"] = "nircache"
+    if cfg.get("proton.radv_transfer_queue"):
+        env["RADV_EXPERIMENTAL"] = "transfer_queue"
     if cfg.get("proton.shader_cache_gb", "default") != "default":
         env["MESA_SHADER_CACHE_MAX_SIZE"] = str(cfg["proton.shader_cache_gb"]).upper()
     if cfg.get("proton.mesa_anti_lag") == "force_on":
@@ -639,7 +639,7 @@ def apply_proton_settings(cfg: dict[str, Any]) -> list[str]:
             cmark.unlink(missing_ok=True)
 
     envd = home / ".config" / "environment.d" / "90-optml-proton.conf"
-    pairs = [(k, env[k]) for k in ("RADV_PERFTEST", "MESA_SHADER_CACHE_MAX_SIZE", "ENABLE_LAYER_MESA_ANTI_LAG", "DISABLE_LAYER_MESA_ANTI_LAG") if k in env]
+    pairs = [(k, env[k]) for k in ("RADV_PERFTEST", "RADV_EXPERIMENTAL", "MESA_SHADER_CACHE_MAX_SIZE", "ENABLE_LAYER_MESA_ANTI_LAG", "DISABLE_LAYER_MESA_ANTI_LAG") if k in env]
     try:
         if pairs:
             envd.parent.mkdir(parents=True, exist_ok=True)
@@ -1528,8 +1528,16 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
     gitem("8 GB VRAM Guard", bool(cfg["proton.vkd3d_8gb_vram"]), vram_st, vram_dt, "Armed (DX12).")
 
     radv_w = [f for k, f in (("proton.radv_nircache", "nircache"), ("proton.radv_transfer_queue", "transfer_queue")) if cfg[k]]
-    radv_ok = all(t in penv.get("RADV_PERFTEST", "") for t in radv_w)
-    gitem("Mesa RADV Tweaks", bool(radv_w), "active" if radv_ok else "inactive", f"RADV_PERFTEST={penv.get('RADV_PERFTEST', '')}" if radv_ok else "Restart game.", f"Armed ({','.join(radv_w)}).")
+    radv_ok = (not cfg["proton.radv_nircache"] or "nircache" in penv.get("RADV_PERFTEST", "")) and (
+        not cfg["proton.radv_transfer_queue"] or "transfer_queue" in penv.get("RADV_EXPERIMENTAL", "") or "transfer_queue" in penv.get("RADV_PERFTEST", "")
+    )
+    radv_active_s = " · ".join(
+        p for p in (
+            f"PERFTEST={penv.get('RADV_PERFTEST')}" if penv.get("RADV_PERFTEST") else "",
+            f"EXPERIMENTAL={penv.get('RADV_EXPERIMENTAL')}" if penv.get("RADV_EXPERIMENTAL") else "",
+        ) if p
+    )
+    gitem("Mesa RADV Tweaks", bool(radv_w), "active" if radv_ok else "inactive", radv_active_s if radv_ok else "Restart game.", f"Armed ({','.join(radv_w)}).")
 
     if cfg["proton.mesa_anti_lag"] == "force_on":
         byp = bool(pid and penv.get("DISABLE_LAYER_MESA_ANTI_LAG") == "1")
@@ -1538,13 +1546,14 @@ def get_diagnostics(cfg: dict[str, Any]) -> dict[str, Any]:
 
     gitem("Kernel 7.2 NTSync", bool(cfg["proton.ntsync"]), "active" if ntsync_fd else "inactive", "Active (/dev/ntsync)." if ntsync_fd else "Restart game.", "Armed.")
 
+    in_gamescope_sess = penv.get("XDG_CURRENT_DESKTOP") == "gamescope" or penv.get("DESKTOP_SESSION") == "gamescope-wayland"
     if wl_ok:
         wl_st, wl_dt = "active", "Active (winewayland.drv)."
-    elif fres != "native" and penv.get("PROTON_ENABLE_WAYLAND") == "1":
-        wl_st, wl_dt = "na", f"Paused while Force Render Res ({fres}) uses XWayland scaling."
+    elif in_gamescope_sess and penv.get("PROTON_ENABLE_WAYLAND") == "1":
+        wl_st, wl_dt = "na", "Gaming Mode uses Gamescope WSI (XWayland) — Wine Wayland applies in Desktop Mode."
     else:
         wl_st, wl_dt = "inactive", "Select GE-Proton & restart game." if not is_ge else "Restart game to activate."
-    gitem("Native Wine Wayland", bool(cfg["proton.wayland"]), wl_st, wl_dt, "Armed (GE-Proton, native res).")
+    gitem("Native Wine Wayland", bool(cfg["proton.wayland"]), wl_st, wl_dt, "Armed (Desktop Mode · GE-Proton).")
 
     return {"running_app_id": aid, "running_app_name": aname, "game_pid": pid, "game_exe": exe, "proton_used": proton, "is_ge_proton_used": is_ge, "graphics_api": api, "display_res": disp_res, "window_res": win_res, "gamescope_filter": real_fname, "gamescope_sharpness": real_sharp, "gamescope_fsr_feedback": fsr_fb, "hw_telemetry": hw_telemetry, "hardware_items": hw, "game_items": gm, "recommendations": recs}
 
